@@ -68,7 +68,7 @@ Para corrigir uma despesa reprovada ou estornada, abra o lançamento em **Despes
 
 ## Trocar a senha do financeiro
 
-No menu da conta, clique em **Alterar senha**, informe a senha atual e confirme a nova. A senha deve ter pelo menos 8 caracteres. Ao salvar, o app encerra as sessões existentes dessa conta.
+No menu da conta, clique em **Alterar senha**, informe a senha atual e confirme a nova. A senha deve ter pelo menos 12 caracteres, e senhas muito comuns são recusadas. Ao salvar, o app encerra as sessões existentes dessa conta.
 
 Se você não se lembra da senha atual, use o PowerShell na pasta do projeto:
 
@@ -76,7 +76,7 @@ Se você não se lembra da senha atual, use o PowerShell na pasta do projeto:
 .\.venv\Scripts\python.exe -m newtech change-password financeiro@newtech.local
 ```
 
-Digite a nova senha duas vezes. Ela deve ter pelo menos 8 caracteres e fica oculta durante a digitação. O comando encerra as sessões existentes dessa conta.
+Digite a nova senha duas vezes. Ela deve ter pelo menos 12 caracteres (senhas muito comuns são recusadas) e fica oculta durante a digitação. O comando encerra as sessões existentes dessa conta.
 
 ## Comprovantes
 

@@ -15,10 +15,11 @@ MIME_EXTENSIONS = {'image/jpeg': 'jpg', 'image/png': 'png', PDF_MIME: 'pdf'}
 def prepare_receipt(data):
     if not isinstance(data, bytes) or not 0 < len(data) <= MAX_BYTES:
         raise ValueError('Envie um comprovante JPEG, PNG ou PDF de até 5 MB.')
-    if data.startswith(b'%PDF-'):
-        if not re.match(rb'%PDF-[12]\.\d[\r\n]', data) or not data.rstrip().endswith(b'%%EOF'):
+    stripped = data.lstrip(b'\xef\xbb\xbf \t\r\n\x0b\x0c')
+    if stripped.startswith(b'%PDF-'):
+        if not re.match(rb'%PDF-[12]\.\d[\r\n]', stripped) or not stripped.rstrip().endswith(b'%%EOF'):
             raise ValueError('O PDF parece incompleto. Selecione outro arquivo.')
-        return data, PDF_MIME, False
+        return stripped, PDF_MIME, False
 
     from PIL import Image, ImageOps
 

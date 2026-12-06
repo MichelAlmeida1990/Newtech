@@ -484,6 +484,133 @@ class AppTest(unittest.TestCase):
         ids = {row[0] for row in rows[1:]}
         self.assertIn('2', ids)
 
+    def test_second_approver_required_above_limit(self):
+        self.credit(cents='2000')
+        self.assertEqual(self.submit('1200')[0], 303)
+        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
+        with app.database() as db:
+            self.assertEqual(db.execute("SELECT status FROM expenses WHERE id=1").fetchone()[0], 'Pendente')
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM expense_approvals').fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM ledger').fetchone()[0], 1)
+        self.assertEqual(self.balances(), (200000, 80000))
+        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 409)
+        status, body, _ = self.admin.request('/review/1/approve')
+        self.assertEqual(status, 409)
+        self.assertIn(b'segundo aprovador', body)
+        with app.database() as db:
+            db.execute("INSERT INTO users VALUES(4,'fin2@test.local','Financeiro 2',?,1)",
+                       (app.password_hash('test-password'),))
+        second = Client(self.server)
+        second.login('fin2@test.local')
+        self.assertEqual(second.request('/review/1/approve', {'csrf': second.csrf})[0], 303)
+        with app.database() as db:
+            self.assertEqual(db.execute("SELECT status FROM expenses WHERE id=1").fetchone()[0], 'Aprovada')
+        self.assertEqual(self.balances(), (80000, 80000))
+
+    def test_rejection_after_first_approval_releases_reserve(self):
+        self.credit(cents='2000')
+        self.assertEqual(self.submit('1200')[0], 303)
+        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
+        fields = {'csrf': self.admin.csrf, 'reason': 'Valor acima do previsto'}
+        self.assertEqual(self.admin.request('/review/1/reject', fields)[0], 303)
+        with app.database() as db:
+            self.assertEqual(db.execute("SELECT status FROM expenses WHERE id=1").fetchone()[0], 'Reprovada')
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM expense_approvals').fetchone()[0], 0)
+        self.assertEqual(self.balances(), (200000, 200000))
+
+    def test_access_log_records_receipt_wallet_and_csv(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.admin.request('/attachment/1')[0], 200)
+        self.assertEqual(self.admin.request('/wallets/2')[0], 200)
+        self.assertEqual(self.admin.request('/expenses.csv')[0], 200)
+        self.assertEqual(self.admin.request('/closing.csv?start=2026-01-01&end=2026-12-31')[0], 200)
+        self.assertEqual(self.employee.request('/attachment/1/view')[0], 200)
+        with app.database() as db:
+            rows = db.execute('SELECT actor,action,target_type,target_id FROM access_log ORDER BY id').fetchall()
+        self.assertEqual([(row[0], row[1], row[2], row[3]) for row in rows], [
+            (1, 'wallet_view', 'wallet', 2),
+            (1, 'receipt_download', 'expense', 1),
+            (1, 'wallet_view', 'wallet', 2),
+            (1, 'csv_export', 'expenses_csv', None),
+            (1, 'csv_export', 'closing_csv', None),
+            (2, 'receipt_view', 'expense', 1),
+        ])
+
+    def test_stronger_password_policy(self):
+        path = '/account/password'
+        base = {'csrf': self.admin.csrf, 'current_password': 'test-password'}
+        short = {**base, 'new_password': 'curta123', 'confirmation': 'curta123'}
+        self.assertEqual(self.admin.request(path, short)[0], 400)
+        common = {**base, 'new_password': 'senha12345678', 'confirmation': 'senha12345678'}
+        self.assertEqual(self.admin.request(path, common)[0], 400)
+        strong = {**base, 'new_password': 'Senha-Forte-2026!', 'confirmation': 'Senha-Forte-2026!'}
+        self.assertEqual(self.admin.request(path, strong)[0], 200)
+        client = Client(self.server)
+        self.assertEqual(client.login_status('fin@test.local', 'Senha-Forte-2026!'), 303)
+
+    def test_cli_password_validation_rejects_weak_passwords(self):
+        with (
+            patch.object(sys, 'argv', ['app.py', 'change-password', 'fin@test.local']),
+            patch('getpass.getpass', side_effect=['curta123', 'curta123']),
+            redirect_stdout(io.StringIO())
+        ):
+            with self.assertRaises(SystemExit):
+                app.main()
+        self.assertEqual(Client(self.server).login_status('fin@test.local', 'test-password'), 303)
+
+
+class PasswordPolicyTest(unittest.TestCase):
+    def test_common_password_list_has_entries(self):
+        self.assertGreaterEqual(len(app.COMMON_PASSWORDS), 50)
+        self.assertIn('senha12345678', app.COMMON_PASSWORDS)
+
+    def test_validate_password(self):
+        with self.assertRaises(ValueError):
+            app.validate_password('curta')
+        with self.assertRaises(ValueError):
+            app.validate_password('senha12345678')
+        app.validate_password('Senha-Forte-2026!')
+
+
+class ReceiptPrefixTest(unittest.TestCase):
+    def test_pdf_with_leading_whitespace_and_bom(self):
+        from newtech.receipts import prepare_receipt
+
+        data, mime, checked = prepare_receipt(b'  \n\xef\xbb\xbf%PDF-1.4\n%%EOF')
+        self.assertEqual(mime, 'application/pdf')
+        self.assertFalse(checked)
+        self.assertTrue(data.startswith(b'%PDF-'))
+
+    def test_pdf_without_eof_still_rejected(self):
+        from newtech.receipts import prepare_receipt
+
+        with self.assertRaises(ValueError):
+            prepare_receipt(b'%PDF-1.4\nsem fim')
+
+
+class ReportingValidationTest(unittest.TestCase):
+    def test_closing_rows_accepts_iso_variants(self):
+        from newtech.reporting import closing_rows
+
+        connection = sqlite3.connect(':memory:')
+        connection.row_factory = sqlite3.Row
+        connection.executescript(app.SCHEMA)
+        connection.execute("INSERT INTO users VALUES(1,'a@test.local','A',?,0)", (app.password_hash('x' * 12),))
+        connection.execute("INSERT INTO ledger(user_id,actor,cents,note,created_at) VALUES(1,1,10000,'teste','2026-11-26 05:00:00')")
+        plain = closing_rows(connection, '2026-11-26 03:00:00', '2026-11-27 03:00:00')
+        variant = closing_rows(connection, '2026-11-26T03:00:00', '2026-11-27T03:00:00.000')
+        self.assertEqual([dict(row) for row in plain], [dict(row) for row in variant])
+        with self.assertRaises(ValueError):
+            closing_rows(connection, 'ontem', '2026-11-27 03:00:00')
+        connection.close()
+
+    def test_operational_date_rejects_invalid(self):
+        from newtech.reporting import operational_date
+
+        with self.assertRaises(ValueError):
+            operational_date('não é data')
+
 
 if __name__ == '__main__':
     unittest.main()

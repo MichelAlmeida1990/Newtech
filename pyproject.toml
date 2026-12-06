@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "newtech"
+version = "1.0.0"
+description = "Sistema local de gestão de despesas corporativas"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "NewTech", email = "financeiro@newtech.local" }]
+license = { text = "Proprietary" }
+dependencies = [
+    "Pillow==12.2.0",
+    "pypdf==7.2.0",
+    "tzdata==2025.3",
+    "python-dotenv==1.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.3",
+    "ruff==0.9.0",
+    "mypy==1.11.1",
+]
+
+[project.scripts]
+newtech = "newtech.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = ["-v", "--tb=short"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = false
+warn_unused_ignores = false
+disallow_any_generics = false
+ignore_missing_imports = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+select = ["E", "F", "W", "B", "I", "N", "C", "UP", "PI", "S", "BLE", "RET"]
+ignore = ["E501", "B008", "N802", "N803", "N806", "N815", "N816", "N817"]
+
+[tool.ruff.isort]
+known-first-party = ["newtech"]
+profile = "black"

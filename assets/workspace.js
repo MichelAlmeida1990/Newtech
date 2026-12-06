@@ -1,0 +1,144 @@
+(() => {
+  const command = document.querySelector('[data-command-dialog]');
+  const drawer = document.querySelector('[data-expense-drawer]');
+  if (!command || !drawer || typeof command.showModal !== 'function') return;
+
+  function configureDialog(dialog) {
+    dialog.querySelector('[data-dialog-close]').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('click', (event) => {
+      if (event.target !== dialog) return;
+      const bounds = dialog.getBoundingClientRect();
+      if (event.clientX < bounds.left || event.clientX > bounds.right ||
+          event.clientY < bounds.top || event.clientY > bounds.bottom) {
+        dialog.close();
+      }
+    });
+  }
+
+  configureDialog(command);
+  configureDialog(drawer);
+
+  const trigger = document.querySelector('[data-command-trigger]');
+  const search = command.querySelector('input[type=search]');
+  const form = search.form;
+  const result = command.querySelector('[data-command-result]');
+  const resultLink = result.querySelector('a');
+  const resultText = result.querySelector('[data-command-text]');
+  const commands = [...command.querySelectorAll('[data-command-link]')];
+  const normalize = (value) => value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLocaleLowerCase('pt-BR');
+  const visibleLinks = () => commands.filter((link) => !link.parentElement.hidden);
+
+  function filterCommands() {
+    const typed = search.value.trim();
+    const needle = normalize(typed);
+    for (const link of commands) {
+      if (link === resultLink) continue;
+      link.parentElement.hidden = !normalize(link.textContent).includes(needle);
+    }
+    result.hidden = !typed;
+    resultLink.href = '/expenses?' + new URLSearchParams({q: typed});
+    resultText.textContent = 'Buscar despesas por “' + typed + '”';
+  }
+
+  function openCommands() {
+    if (command.open || drawer.open) return;
+    search.value = '';
+    filterCommands();
+    command.showModal();
+    search.focus();
+  }
+
+  trigger.hidden = false;
+  trigger.addEventListener('click', openCommands);
+  search.addEventListener('input', filterCommands);
+  document.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'k' && !drawer.open) {
+      event.preventDefault();
+      openCommands();
+    }
+  });
+  form.addEventListener('submit', (event) => {
+    const match = visibleLinks().find((link) => link !== resultLink);
+    if (!match) return;
+    event.preventDefault();
+    match.click();
+  });
+  command.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    const links = visibleLinks();
+    if (!links.length) return;
+    event.preventDefault();
+    const index = links.indexOf(document.activeElement);
+    const next = event.key === 'ArrowDown' ? (index + 1) % links.length : (index <= 0 ? links.length - 1 : index - 1);
+    links[next].focus();
+  });
+
+  const caption = drawer.querySelector('[data-drawer-caption]');
+  const title = drawer.querySelector('[data-drawer-title]');
+  const feedback = drawer.querySelector('[data-drawer-feedback]');
+  const content = drawer.querySelector('[data-drawer-content]');
+  const amount = drawer.querySelector('[data-drawer-amount]');
+  const facts = drawer.querySelector('[data-drawer-facts]');
+  const image = drawer.querySelector('[data-drawer-image]');
+  const receipt = drawer.querySelector('[data-drawer-receipt]');
+  const download = drawer.querySelector('[data-drawer-download]');
+  const openFull = drawer.querySelector('[data-drawer-open]');
+  const review = drawer.querySelector('[data-drawer-review]');
+  let pending;
+
+  async function showExpense(button) {
+    pending?.abort();
+    const controller = new AbortController();
+    pending = controller;
+    title.textContent = 'Prévia da despesa';
+    caption.textContent = 'Despesa';
+    feedback.textContent = 'Carregando despesa…';
+    content.hidden = true;
+    review.hidden = true;
+    openFull.href = button.dataset.peekFull;
+    drawer.showModal();
+
+    try {
+      const response = await fetch(button.dataset.peek, {signal: controller.signal, mode: 'same-origin', redirect: 'error'});
+      if (!response.ok) throw new Error('Prévia indisponível');
+      const expense = await response.json();
+      if (pending !== controller || !drawer.open) return;
+
+      caption.textContent = 'Despesa #' + expense.id;
+      title.textContent = expense.description;
+      amount.textContent = expense.value;
+      facts.replaceChildren(...expense.facts.flatMap(([label, value]) => {
+        const term = document.createElement('dt');
+        const detail = document.createElement('dd');
+        term.textContent = label;
+        detail.textContent = value;
+        return [term, detail];
+      }));
+      receipt.hidden = !expense.attachment;
+      download.hidden = !expense.attachment;
+      image.hidden = !expense.image;
+      if (expense.image) image.src = expense.image;
+      if (expense.attachment) download.href = expense.attachment;
+      if (expense.review) {
+        review.href = expense.review;
+        review.hidden = false;
+      }
+      content.hidden = false;
+      feedback.textContent = '';
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        feedback.textContent = 'A prévia está indisponível. Você pode abrir a despesa completa.';
+      }
+    }
+  }
+
+  drawer.addEventListener('close', () => {
+    pending?.abort();
+    pending = undefined;
+    image.removeAttribute('src');
+  });
+  for (const button of document.querySelectorAll('[data-peek]')) {
+    button.hidden = false;
+    button.addEventListener('click', () => showExpense(button));
+  }
+})();

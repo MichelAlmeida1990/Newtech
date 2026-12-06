@@ -78,6 +78,22 @@ Se você não se lembra da senha atual, use o PowerShell na pasta do projeto:
 
 Digite a nova senha duas vezes. Ela deve ter pelo menos 8 caracteres e fica oculta durante a digitação. O comando encerra as sessões existentes dessa conta.
 
+## Verificação em duas etapas (MFA)
+
+Administradores entram com senha e com um código de 6 dígitos do aplicativo autenticador (TOTP). Colaboradores seguem só com senha.
+
+No primeiro login após a ativação do MFA, o financeiro é direcionado obrigatoriamente para o cadastro: a tela exibe o segredo em base32 e a URL `otpauth://` para entrada manual no aplicativo autenticador (sem QR code). O cadastro só conclui após digitar um código válido gerado pelo aplicativo.
+
+Na mesma tela, o app exibe 8 códigos de recuperação de uso único. Guarde-os em local seguro: eles são mostrados uma única vez e servem para entrar quando o aplicativo autenticador não estiver disponível. Cada código só funciona uma vez.
+
+Se perder o acesso ao aplicativo e aos códigos de recuperação, outro administrador (ou quem opera o servidor) desativa o MFA da conta:
+
+```powershell
+.\.venv\Scripts\python.exe -m newtech reset-mfa financeiro@newtech.local
+```
+
+O comando pede que você digite o e-mail da conta para confirmar e registra a execução no log. Depois disso, o próximo login da conta volta a exigir o cadastro do MFA.
+
 ## Comprovantes
 
 Para o piloto, use JPEG ou PNG de até 5 MB. Fotos novas são verificadas, decodificadas e regravadas sem metadados. PDFs e arquivos do banco antigo aguardam verificação. Enquanto estiverem aguardando, o download e a aprovação ficam bloqueados.
@@ -132,4 +148,4 @@ make lint      # ruff + mypy
 make format    # ruff format
 ```
 
-A configuração local atende somente em loopback. Uma publicação em rede exige configuração de produção com HTTPS, políticas de sessão e MFA para o financeiro.
+A configuração local atende somente em loopback. Uma publicação em rede exige configuração de produção com HTTPS e políticas de sessão; o MFA para o financeiro já está ativo.

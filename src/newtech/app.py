@@ -26,6 +26,7 @@ from dotenv import load_dotenv
 from newtech.config import settings
 from newtech.logger import log
 
+from newtech import totp
 from newtech.receipts import MIME_EXTENSIONS, PDF_MIME, prepare_receipt, verify_pdf
 from newtech.reporting import SAO_PAULO, approved_series, closing_period, closing_rows, operational_date
 
@@ -47,12 +48,25 @@ STATIC_FILES = {
 }
 MIN_PASSWORD_LENGTH = 8
 DEFAULT_PORT = 8765
+MFA_CHALLENGE_SECONDS = 600
+MFA_SETUP_SECONDS = 1800
 EXPIRED_SESSION_COOKIE = 'newtech=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL,
- name TEXT NOT NULL, password TEXT NOT NULL, admin INTEGER NOT NULL CHECK(admin IN (0,1)));
+ name TEXT NOT NULL, password TEXT NOT NULL, admin INTEGER NOT NULL CHECK(admin IN (0,1)),
+ mfa_secret TEXT, mfa_enabled INTEGER NOT NULL DEFAULT 0 CHECK(mfa_enabled IN (0,1)),
+ mfa_last_counter INTEGER);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER REFERENCES users,
  csrf TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mfa_pending(
+ user_id INTEGER PRIMARY KEY REFERENCES users, secret TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mfa_challenges(
+ token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users, previous_token TEXT,
+ expires INTEGER NOT NULL, created_at INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE TABLE IF NOT EXISTS recovery_codes(
+ user_id INTEGER NOT NULL REFERENCES users, code_hash TEXT NOT NULL,
+ used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0,1)),
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(user_id, code_hash));
 CREATE TABLE IF NOT EXISTS operation_notices(
  session_token TEXT PRIMARY KEY REFERENCES sessions(token) ON DELETE CASCADE,
  notice_token TEXT NOT NULL, result TEXT NOT NULL);
@@ -100,6 +114,17 @@ def database():
     finally:
         connection.close()
 
+def ensure_mfa_columns(db):
+    """Bancos criados antes do MFA não têm as colunas novas: adiciona em place."""
+    columns = {row[1] for row in db.execute('PRAGMA table_info(users)').fetchall()}
+    if 'mfa_secret' not in columns:
+        db.execute('ALTER TABLE users ADD COLUMN mfa_secret TEXT')
+    if 'mfa_enabled' not in columns:
+        db.execute('ALTER TABLE users ADD COLUMN mfa_enabled INTEGER NOT NULL DEFAULT 0')
+    if 'mfa_last_counter' not in columns:
+        db.execute('ALTER TABLE users ADD COLUMN mfa_last_counter INTEGER')
+
+
 def password_hash(password, salt=None):
     salt = salt or secrets.token_hex(16)
     result = hashlib.pbkdf2_hmac('sha256', password.encode(), bytes.fromhex(salt), 600_000)
@@ -109,6 +134,21 @@ def password_hash(password, salt=None):
 def replace_password(db, user_id, new_hash):
     db.execute('UPDATE users SET password=? WHERE id=?', (new_hash, user_id))
     db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
+
+
+def create_session(db, user_id, previous_token=None):
+    """Cria a sessão após o login (com MFA já verificado, se houver)."""
+    token = secrets.token_hex(32)
+    db.execute('DELETE FROM sessions WHERE expires<=unixepoch()')
+    if previous_token:
+        db.execute('DELETE FROM sessions WHERE token=?', (previous_token,))
+    db.execute('INSERT INTO sessions VALUES(?,?,?,unixepoch()+28800)',
+               (hashlib.sha256(token.encode()).hexdigest(), user_id, secrets.token_hex(32)))
+    return token
+
+
+def session_cookie(token):
+    return f'newtech={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800'
 
 
 def balances(db, user_id):
@@ -505,6 +545,20 @@ class App(BaseHTTPRequestHandler):
             return self.serve(200, (ASSETS / filename).read_bytes(), mime)
         with database() as db:
             user = self.session(db)
+            if path == '/login/mfa':
+                if user:
+                    return self.redirect('/account/mfa/setup' if (user['admin'] and not user['mfa_enabled']) else '/')
+                return self.mfa_page(db)
+            if user and user['admin'] and not user['mfa_enabled'] and path != '/account/mfa/setup':
+                return self.redirect('/account/mfa/setup')
+            if path == '/account/mfa/setup':
+                if not user:
+                    return self.redirect()
+                if not user['admin']:
+                    return self.page('Acesso recusado', '<a href="/">Voltar</a>', user, 403)
+                if user['mfa_enabled']:
+                    return self.redirect()
+                return self.mfa_setup_page(db, user)
             if path == '/account/password':
                 if not user:
                     return self.redirect()
@@ -1137,25 +1191,33 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
             with database() as db:
                 user = self.session(db)
                 finance_action = review or reversal or path in ('/credit', '/credit/confirm', '/credit/edit')
-                if not finance_action and path not in ('/login', '/logout', '/expense', '/account/password'):
+                if not finance_action and path not in ('/login', '/login/mfa', '/logout', '/expense', '/account/password', '/account/mfa/setup'):
                     return self.page('Página indisponível','<a href="/">Voltar</a>',user,404)
-                if path != '/login' and not user:
+                if path not in ('/login', '/login/mfa') and not user:
                     return self.page('Sessão expirada','<a href="/">Entrar</a>',status=401)
                 fields = self.read_form()
-                if path == '/login':
+                if path in ('/login', '/login/mfa'):
                     cookie = re.search(r'(?:^|;\s*)newtech_login=([a-f0-9]{64})(?:;|$)', self.headers.get('Cookie', ''))
                     challenge = fields.get('login_csrf', '')
                     if not cookie or not hmac.compare_digest(cookie[1].encode(), challenge.encode()):
                         return self.page('Formulário de login expirado', '<a href="/">Reabrir o formulário</a>', status=403)
-                    return self.login(db, fields, user)
+                    if path == '/login':
+                        return self.login(db, fields, user)
+                    return self.verify_mfa(db, fields)
                 csrf = fields.get('csrf', '')
                 if not isinstance(csrf, str) or not hmac.compare_digest(csrf.encode(), user['csrf'].encode()):
                     return self.page('Acesso recusado','<a href="/">Voltar</a>',user,403)
                 if path == '/logout':
                     db.execute('DELETE FROM sessions WHERE token=?', (user['token'],))
                     return self.redirect(cookie=EXPIRED_SESSION_COOKIE)
+                if user['admin'] and not user['mfa_enabled'] and path != '/account/mfa/setup':
+                    return self.redirect('/account/mfa/setup')
                 if path == '/account/password':
                     return self.change_own_password(db, user, fields)
+                if path == '/account/mfa/setup':
+                    if not user['admin']:
+                        return self.page('Acesso recusado', '<a href="/">Voltar</a>', user, 403)
+                    return self.confirm_mfa_setup(db, user, fields)
                 if bool(user['admin']) != bool(finance_action):
                     return self.page('Acesso recusado','<a href="/">Voltar</a>',user,403)
                 original_id = None
@@ -1311,14 +1373,148 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
         if not db.execute('SELECT 1 FROM users WHERE id=? AND password=?', (row['id'], reference)).fetchone():
             db.rollback()
             return self.page('Credenciais inválidas','<a href="/">Tentar novamente</a>',status=401)
+        if row['admin'] and row['mfa_enabled']:
+            challenge = secrets.token_hex(32)
+            db.execute('INSERT INTO mfa_challenges(token,user_id,previous_token,expires) VALUES(?,?,?,unixepoch()+?)',
+                       (hashlib.sha256(challenge.encode()).hexdigest(), row['id'],
+                        previous_session['token'] if previous_session else None, MFA_CHALLENGE_SECONDS))
+            db.commit()
+            cookie = f'newtech_mfa={challenge}; Path=/login; HttpOnly; SameSite=Strict; Max-Age={MFA_CHALLENGE_SECONDS}'
+            return self.redirect('/login/mfa', cookie=cookie)
         self.clear_account_attempts(email)
-        token = secrets.token_hex(32)
-        db.execute('DELETE FROM sessions WHERE expires<=unixepoch()')
-        if previous_session:
-            db.execute('DELETE FROM sessions WHERE token=?', (previous_session['token'],))
-        db.execute('INSERT INTO sessions VALUES(?,?,?,unixepoch()+28800)', (hashlib.sha256(token.encode()).hexdigest(), row['id'], secrets.token_hex(32)))
+        token = create_session(db, row['id'], previous_session['token'] if previous_session else None)
         db.commit()
-        return self.redirect(cookie=f'newtech={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800')
+        return self.redirect(cookie=session_cookie(token))
+
+    def mfa_page(self, db, error='', status=200):
+        cookie = re.search(r'(?:^|;\s*)newtech_mfa=([a-f0-9]{64})(?:;|$)', self.headers.get('Cookie', ''))
+        challenge = None
+        if cookie:
+            challenge = db.execute('SELECT 1 FROM mfa_challenges WHERE token=? AND expires>unixepoch()',
+                                   (hashlib.sha256(cookie[1].encode()).hexdigest(),)).fetchone()
+        if not challenge:
+            return self.redirect()
+        challenge_token = secrets.token_hex(32)
+        notice = f'<p class="notice" role="alert">{escape(error)}</p>' if error else ''
+        fields = f'''{notice}<input type="hidden" name="login_csrf" value="{challenge_token}">
+<label>Código de verificação<input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="12" required></label>
+<p>Digite o código de 6 dígitos do aplicativo autenticador ou um código de recuperação.</p>
+<button class="button">Verificar <span aria-hidden="true">→</span></button>'''
+        cookie_header = ('Set-Cookie', f'newtech_login={challenge_token}; Path=/login; HttpOnly; SameSite=Strict; Max-Age=1800')
+        return self.page('Verificação em duas etapas', self.form('/login/mfa', None, fields), status=status, extra=[cookie_header])
+
+    def _find_recovery_code(self, db, user_id, code):
+        """Return the stored hash of a matching unused recovery code, else None."""
+        normalized = totp.normalize_recovery_code(code)
+        if not normalized:
+            return None
+        for stored in db.execute('SELECT code_hash FROM recovery_codes WHERE user_id=? AND used=0', (user_id,)).fetchall():
+            salt = stored['code_hash'].split(':')[0]
+            if hmac.compare_digest(password_hash(normalized, salt), stored['code_hash']):
+                return stored['code_hash']
+        return None
+
+    def verify_mfa(self, db, fields):
+        cookie = re.search(r'(?:^|;\s*)newtech_mfa=([a-f0-9]{64})(?:;|$)', self.headers.get('Cookie', ''))
+        if not cookie:
+            return self.redirect()
+        token_hash = hashlib.sha256(cookie[1].encode()).hexdigest()
+        challenge = db.execute('''
+            SELECT c.*, u.email, u.mfa_secret, u.mfa_last_counter
+            FROM mfa_challenges c JOIN users u ON u.id=c.user_id
+            WHERE c.token=? AND c.expires>unixepoch()
+        ''', (token_hash,)).fetchone()
+        if not challenge or not challenge['mfa_secret']:
+            return self.page('Verificação expirada', '<a href="/">Entrar novamente</a>', status=401)
+        if not self.reserve_auth_attempt(challenge['email']):
+            return self.page('Aguarde para tentar novamente', '<a href="/">Voltar</a>', status=429)
+        code = (fields.get('code') or '').strip()
+        db.execute('BEGIN IMMEDIATE')
+        fresh = db.execute('''
+            SELECT c.*, u.email, u.mfa_secret, u.mfa_last_counter
+            FROM mfa_challenges c JOIN users u ON u.id=c.user_id
+            WHERE c.token=? AND c.expires>unixepoch()
+        ''', (token_hash,)).fetchone()
+        if not fresh or not fresh['mfa_secret']:
+            db.rollback()
+            return self.page('Verificação expirada', '<a href="/">Entrar novamente</a>', status=401)
+        matched = None
+        recovery_hash = None
+        if re.fullmatch(r'[0-9]{6}', code):
+            matched = totp.verify(fresh['mfa_secret'], code)
+            if matched is not None and fresh['mfa_last_counter'] is not None and matched <= fresh['mfa_last_counter']:
+                matched = None
+        if matched is None:
+            recovery_hash = self._find_recovery_code(db, fresh['user_id'], code)
+        if matched is None and recovery_hash is None:
+            db.rollback()
+            return self.page('Código inválido', '<p>Confira o código no aplicativo autenticador ou use um código de recuperação.</p><a href="/login/mfa">Tentar novamente</a>', status=401)
+        if matched is not None:
+            db.execute('UPDATE users SET mfa_last_counter=? WHERE id=?', (matched, fresh['user_id']))
+        else:
+            db.execute('UPDATE recovery_codes SET used=1 WHERE user_id=? AND code_hash=?', (fresh['user_id'], recovery_hash))
+        db.execute('DELETE FROM mfa_challenges WHERE token=?', (token_hash,))
+        self.clear_account_attempts(fresh['email'])
+        token = create_session(db, fresh['user_id'], fresh['previous_token'])
+        db.commit()
+        return self.redirect(cookie=session_cookie(token))
+
+    def mfa_setup_page(self, db, user, error='', status=200):
+        row = db.execute('SELECT secret FROM mfa_pending WHERE user_id=? AND created_at>unixepoch()-?',
+                         (user['id'], MFA_SETUP_SECONDS)).fetchone()
+        if row:
+            secret = row['secret']
+        else:
+            secret = totp.generate_secret()
+            db.execute('INSERT INTO mfa_pending(user_id,secret,created_at) VALUES(?,?,unixepoch()) '
+                       'ON CONFLICT(user_id) DO UPDATE SET secret=excluded.secret,created_at=excluded.created_at',
+                       (user['id'], secret))
+            db.commit()
+        url = totp.otpauth_url(secret, user['email'])
+        notice = f'<p class="notice" role="alert">{escape(error)}</p>' if error else ''
+        fields = f'''{notice}<p>Ative a verificação em duas etapas para proteger a conta do financeiro. Abra o aplicativo autenticador e cadastre esta conta com o segredo abaixo (ou toque no link).</p>
+<p><a href="{escape(url)}">Abrir no aplicativo autenticador</a></p>
+<p>Segredo: <code>{escape(secret)}</code></p>
+<label>Código de confirmação <small>6 dígitos do aplicativo</small>
+<input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required></label>
+<p>Depois de ativar, você verá 8 códigos de recuperação. Guarde-os — eles aparecem uma única vez.</p>
+<button class="button">Ativar verificação em duas etapas</button>'''
+        return self.page('Ativar verificação em duas etapas', self.form('/account/mfa/setup', user, fields), user, status)
+
+    def confirm_mfa_setup(self, db, user, fields):
+        if not self.reserve_auth_attempt(user['email']):
+            return self.mfa_setup_page(db, user, 'Aguarde um minuto para tentar novamente.', 429)
+        row = db.execute('SELECT secret FROM mfa_pending WHERE user_id=? AND created_at>unixepoch()-?',
+                         (user['id'], MFA_SETUP_SECONDS)).fetchone()
+        if not row:
+            return self.mfa_setup_page(db, user, 'O cadastro expirou. Um novo segredo foi gerado — cadastre-o novamente no aplicativo.', 400)
+        code = (fields.get('code') or '').strip()
+        matched = totp.verify(row['secret'], code)
+        if matched is None:
+            return self.mfa_setup_page(db, user, 'Código inválido. Confira o código no aplicativo autenticador e tente novamente.', 400)
+        codes = totp.generate_recovery_codes()
+        db.execute('BEGIN IMMEDIATE')
+        fresh = db.execute('SELECT secret FROM mfa_pending WHERE user_id=? AND created_at>unixepoch()-?',
+                           (user['id'], MFA_SETUP_SECONDS)).fetchone()
+        if not fresh or fresh['secret'] != row['secret']:
+            db.rollback()
+            return self.mfa_setup_page(db, user, 'O cadastro expirou. Um novo segredo foi gerado — cadastre-o novamente no aplicativo.', 400)
+        db.execute('UPDATE users SET mfa_secret=?, mfa_enabled=1, mfa_last_counter=? WHERE id=?',
+                   (row['secret'], matched, user['id']))
+        db.execute('DELETE FROM mfa_pending WHERE user_id=?', (user['id'],))
+        db.execute('DELETE FROM sessions WHERE user_id=? AND token<>?', (user['id'], user['token']))
+        db.execute('DELETE FROM recovery_codes WHERE user_id=?', (user['id'],))
+        for plain in codes:
+            db.execute('INSERT INTO recovery_codes(user_id,code_hash) VALUES(?,?)',
+                       (user['id'], password_hash(totp.normalize_recovery_code(plain))))
+        db.commit()
+        self.clear_account_attempts(user['email'])
+        items = ''.join(f'<li><code>{escape(plain)}</code></li>' for plain in codes)
+        content = f'''<p class="notice">Verificação em duas etapas ativada. Guarde estes códigos de recuperação — cada um só pode ser usado uma vez, e eles não serão exibidos novamente.</p>
+<ul>{items}</ul>
+<p>Se perder o acesso ao aplicativo e aos códigos, quem opera o servidor pode executar <code>python -m newtech reset-mfa {escape(user['email'])}</code>.</p>
+<a href="/">Voltar à Visão geral</a>'''
+        return self.page('Códigos de recuperação', content, user)
 
     def credit(self, db, user, fields):
         employee = int(fields['employee'])
@@ -1533,6 +1729,27 @@ def reserve_legacy_port(port=DEFAULT_PORT):
         yield
 
 
+def confirm_account_action(parser, email, description):
+    """Pede que o operador digite o e-mail da conta e registra cada desfecho no log.
+
+    Mesmo padrão do `change-password` (lote 1): a confirmação digitada e o registro
+    com operador do SO + conta + resultado são a única barreira do comando — quem
+    tem o shell ainda consegue executar, mas fica registrado.
+    """
+    import getpass
+
+    operator = getpass.getuser()
+    try:
+        typed = input(f'{description} da conta {email}. Digite o e-mail da conta para confirmar: ').strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        log.warning('Operação cancelada: conta=%s operador=%s', email, operator)
+        parser.exit(1, '\nOperação cancelada.\n')
+    if typed != email:
+        log.warning('Confirmação divergente: conta=%s operador=%s', email, operator)
+        parser.error('A confirmação não confere com o e-mail da conta.')
+    return operator
+
+
 def read_new_password(parser, prompt, cancelled):
     import getpass
 
@@ -1561,6 +1778,8 @@ def main():
     add.add_argument('name')
     password_command = commands.add_parser('change-password', help='trocar a senha e encerrar as sessões da conta')
     password_command.add_argument('email')
+    reset_mfa = commands.add_parser('reset-mfa', help='desativar a verificação em duas etapas de uma conta')
+    reset_mfa.add_argument('email')
     verify = commands.add_parser('verify-receipt', help='verificar e liberar um comprovante')
     verify.add_argument('expense_id', type=int)
     backup = commands.add_parser('backup', help='criar uma cópia verificada do banco atual')
@@ -1595,6 +1814,7 @@ def main():
     DB.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with database() as db:
         db.executescript(SCHEMA)
+        ensure_mfa_columns(db)
         if args.command == 'add-user':
             password = read_new_password(parser, 'Senha', 'Cadastro cancelado.')
             try:
@@ -1612,6 +1832,27 @@ def main():
             with db:
                 replace_password(db, user['id'], new_hash)
             print('Senha atualizada. Entre novamente com a nova senha.')
+            return
+        if args.command == 'reset-mfa':
+            email = args.email.strip().lower()
+            user = db.execute('SELECT id,admin,mfa_enabled FROM users WHERE email=?', (email,)).fetchone()
+            if not user:
+                import getpass
+                log.warning('reset-mfa recusado: conta inexistente conta=%s operador=%s', email, getpass.getuser())
+                parser.error('Conta não cadastrada.')
+            operator = confirm_account_action(parser, email, 'Desativar a verificação em duas etapas')
+            was_enabled = bool(user['mfa_enabled'])
+            with db:
+                db.execute('UPDATE users SET mfa_secret=NULL, mfa_enabled=0, mfa_last_counter=NULL WHERE id=?', (user['id'],))
+                db.execute('DELETE FROM mfa_pending WHERE user_id=?', (user['id'],))
+                db.execute('DELETE FROM mfa_challenges WHERE user_id=?', (user['id'],))
+                db.execute('DELETE FROM recovery_codes WHERE user_id=?', (user['id'],))
+                db.execute('DELETE FROM sessions WHERE user_id=?', (user['id'],))
+            log.warning('reset-mfa concluído: conta=%s operador=%s mfa_ativo=%s', email, operator, was_enabled)
+            if was_enabled:
+                print('Verificação em duas etapas desativada. A conta precisará cadastrar novamente no próximo login.')
+            else:
+                print('A conta não tinha verificação em duas etapas ativa.')
             return
     if args.command == 'verify-receipt':
         if not 1 <= args.expense_id < 10**18:

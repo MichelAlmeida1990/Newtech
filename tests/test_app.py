@@ -256,6 +256,7 @@ class AppTest(unittest.TestCase):
         with (
             patch.object(sys, 'argv', ['app.py', 'change-password', 'fin@test.local']),
             patch('getpass.getpass', side_effect=['nova-senha-teste', 'nova-senha-teste']),
+            patch('builtins.input', return_value='fin@test.local'),
             redirect_stdout(io.StringIO())
         ):
             app.main()
@@ -483,6 +484,96 @@ class AppTest(unittest.TestCase):
         self.assertEqual(rows[0][1], 'Colaborador')
         ids = {row[0] for row in rows[1:]}
         self.assertIn('2', ids)
+
+    def test_change_password_cli_requires_typed_confirmation_and_logs(self):
+        with (
+            patch.object(sys, 'argv', ['app.py', 'change-password', 'fin@test.local']),
+            patch('getpass.getpass', side_effect=['nova-senha-teste', 'nova-senha-teste']),
+            patch('builtins.input', return_value='outro@test.local'),
+            patch.object(app, 'log'),
+            redirect_stdout(io.StringIO())
+        ):
+            with self.assertRaises(SystemExit):
+                app.main()
+        client = Client(self.server)
+        self.assertEqual(client.login_status('fin@test.local', 'nova-senha-teste'), 401)
+        self.assertEqual(client.login_status('fin@test.local', 'test-password'), 303)
+
+    def test_change_password_cli_logs_operator_and_result(self):
+        with (
+            patch.object(sys, 'argv', ['app.py', 'change-password', 'fin@test.local']),
+            patch('getpass.getpass', side_effect=['nova-senha-teste', 'nova-senha-teste']),
+            patch('builtins.input', return_value='fin@test.local'),
+            patch.object(app, 'log') as mock_log,
+            redirect_stdout(io.StringIO())
+        ):
+            app.main()
+        calls = [str(call) for call in mock_log.warning.call_args_list]
+        self.assertTrue(any('fin@test.local' in call and 'concluida' in call for call in calls),
+                        f'log de auditoria ausente: {calls}')
+
+    def test_duplicate_receipt_warning_on_review_page(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.submit(key='c')[0], 303)
+        status, review, _ = self.admin.request('/review/2/approve')
+        self.assertEqual(status, 200)
+        self.assertIn('Comprovante idêntico em outra despesa'.encode(), review)
+        black = io.BytesIO()
+        Image.new('RGB', (20, 20), 'black').save(black, 'PNG')
+        self.assertEqual(self.submit(key='d', attachment=black.getvalue())[0], 303)
+        status, review, _ = self.admin.request('/review/3/approve')
+        self.assertEqual(status, 200)
+        self.assertNotIn('Comprovante idêntico em outra despesa'.encode(), review)
+
+    def test_expired_session_is_rejected(self):
+        with app.database() as db:
+            db.execute('UPDATE sessions SET expires=unixepoch()-1')
+        status, body, _ = self.admin.request('/')
+        self.assertEqual(status, 200)
+        self.assertIn(b'Entre com a sua conta NewTech.', body)
+        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 401)
+
+    def test_post_with_foreign_origin_and_missing_csrf_is_rejected(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        fields = {'csrf': self.admin.csrf}
+        status, _, _ = self.admin.request('/review/1/approve', fields, origin='https://evil.example')
+        self.assertEqual(status, 403)
+        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': ''})[0], 403)
+        self.assertEqual(self.admin.request('/review/1/approve', fields)[0], 303)
+
+    def test_login_rate_limit_blocks_repeated_failures(self):
+        client = Client(self.server)
+        for _ in range(8):
+            self.assertEqual(client.login_status('fin@test.local', 'senha-errada'), 401)
+        self.assertEqual(client.login_status('fin@test.local', 'senha-errada'), 429)
+        self.assertEqual(client.login_status('fin@test.local', 'test-password'), 429)
+
+    def test_asset_and_attachment_traversal(self):
+        self.assertEqual(self.admin.request('/assets/../app.py')[0], 404)
+        self.assertEqual(self.admin.request('/assets/%2e%2e/app.py')[0], 404)
+        self.assertEqual(self.admin.request('/attachment/abc')[0], 404)
+        self.assertEqual(self.admin.request('/attachment/9999999999999999999')[0], 404)
+        self.assertEqual(self.admin.request('/assets/newtech-identidade.jpeg')[0], 200)
+
+    def test_corrupted_receipts_and_hostile_input(self):
+        self.credit()
+        valid = self.image()
+        self.assertEqual(self.submit(attachment=valid[:len(valid)//2])[0], 400)
+        self.assertEqual(self.submit(key='c', attachment=b'%PDF-1.4\nconteudo incompleto')[0], 400)
+        self.assertEqual(self.submit(key='d', attachment=b'x' * 5_000_001)[0], 400)
+        self.assertEqual(self.submit(key='e', description="' OR 1=1 --")[0], 303)
+        detail = self.employee.request('/expenses/1')[1]
+        self.assertIn(b'OR 1=1', detail)
+        query = urlencode({'q': "' OR '1'='1"})
+        status, listing, _ = self.employee.request('/expenses?' + query)
+        self.assertEqual(status, 200)
+        self.assertNotIn(b'/expenses/1?', listing)
+
+    def test_database_uses_wal(self):
+        with app.database() as db:
+            self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
 
 
 if __name__ == '__main__':

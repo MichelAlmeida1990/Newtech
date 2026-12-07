@@ -1,7 +1,9 @@
 import concurrent.futures
 from contextlib import closing
+from contextlib import redirect_stderr
 from contextlib import redirect_stdout
 import csv
+import datetime as dt
 import http.client
 import io
 import json
@@ -17,8 +19,11 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from PIL import Image
+from pypdf import PdfWriter
+from pypdf.generic import NameObject, TextStringObject
 
 from newtech import app
+from newtech.receipts import check_pdf_structure
 from newtech.reporting import closing_period, closing_rows, operational_date
 
 
@@ -141,14 +146,21 @@ class AppTest(unittest.TestCase):
         with app.database() as db:
             return app.balances(db, 2)
 
-    def test_confirm_reject_approve_and_retry(self):
+    def test_credit_confirmation_is_idempotent_by_request_key(self):
         fields = self.credit()
         self.assertEqual(self.admin.request('/credit', fields)[0], 303)
         self.assertEqual(self.admin.request('/credit', dict(fields, amount='550'))[0], 409)
+
+    def test_expense_submission_is_idempotent_by_request_key(self):
+        self.credit()
         self.assertEqual(self.submit()[0], 303)
         self.assertEqual(self.submit()[0], 303)
         self.assertEqual(self.submit('121')[0], 409)
         self.assertEqual(self.balances(), (50000, 38000))
+
+    def test_review_pages_enforce_role_and_reject_requires_reason(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
         self.assertEqual(self.employee.request('/review/1/approve')[0], 403)
         approval = self.admin.request('/review/1/approve')[1]
         rejection = self.admin.request('/review/1/reject')[1]
@@ -158,6 +170,11 @@ class AppTest(unittest.TestCase):
         self.assertEqual(self.admin.request('/review/1/reject', dict(csrf=self.admin.csrf, reason=''))[0], 400)
         self.assertEqual(self.admin.request('/review/1/reject', dict(csrf=self.admin.csrf, reason='Revisar'))[0], 303)
         self.assertEqual(self.balances(), (50000, 50000))
+
+    def test_rejected_expense_cannot_be_approved_and_approval_is_idempotent(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.admin.request('/review/1/reject', {'csrf': self.admin.csrf, 'reason': 'Revisar'})[0], 303)
         status, body, _ = self.admin.request('/review/1/approve', dict(csrf=self.admin.csrf))
         self.assertEqual(status, 409)
         self.assertIn(b'Reprovada', body)
@@ -362,18 +379,28 @@ class AppTest(unittest.TestCase):
         self.assertEqual(outsider.request(path)[0], 404)
 
     def test_dashboard_spend_periods_follow_role_scope(self):
-        self.credit()
-        today = app.dt.datetime.now(app.SAO_PAULO).date().isoformat()
-        self.assertEqual(self.submit(day=today)[0], 303)
-        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
-        weekly = self.admin.request('/')[1]
-        month = self.employee.request('/?period=28')[1]
-        self.assertEqual(weekly.count(b'class="trend-column"'), 7)
-        self.assertEqual(month.count(b'class="trend-column"'), 4)
-        self.assertIn(b'class="trend-total">R$ 120,00', month)
-        outsider = Client(self.server)
-        outsider.login('other@test.local')
-        self.assertIn(b'class="trend-total">R$ 0,00', outsider.request('/')[1])
+        # Data/hora fixa: o teste usava a hora real e podia virar o período perto
+        # da meia-noite (virada de mês). 15/11/2026, 12h, fica longe de qualquer corte.
+        frozen = dt.datetime(2026, 11, 15, 12, 0, tzinfo=app.SAO_PAULO)
+
+        class FrozenDatetime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen if tz is None else frozen.astimezone(tz)
+
+        with patch.object(app.dt, 'datetime', FrozenDatetime):
+            self.credit()
+            today = app.dt.datetime.now(app.SAO_PAULO).date().isoformat()
+            self.assertEqual(self.submit(day=today)[0], 303)
+            self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
+            weekly = self.admin.request('/')[1]
+            month = self.employee.request('/?period=28')[1]
+            self.assertEqual(weekly.count(b'class="trend-column"'), 7)
+            self.assertEqual(month.count(b'class="trend-column"'), 4)
+            self.assertIn(b'class="trend-total">R$ 120,00', month)
+            outsider = Client(self.server)
+            outsider.login('other@test.local')
+            self.assertIn(b'class="trend-total">R$ 0,00', outsider.request('/')[1])
 
     def test_expense_reversal_reconciles_ledger_and_allows_a_linked_correction(self):
         self.credit()
@@ -419,7 +446,7 @@ class AppTest(unittest.TestCase):
         self.assertEqual(self.submit(key='c', category='Compra de material', site='Obra Norte')[0], 303)
         self.assertIn(b'Obra Norte', self.admin.request('/expenses/2')[1])
 
-    def test_employee_resubmits_rejected_expense_once_with_auditable_history(self):
+    def test_resubmit_is_only_available_after_rejection(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
         url = '/expenses/1/resubmit'
@@ -430,7 +457,13 @@ class AppTest(unittest.TestCase):
         })[0], 303)
         self.assertEqual(self.balances(), (50000, 50000))
 
-        code, page, _ = self.employee.request(url)
+    def test_resubmit_form_shows_reason_and_preserves_values(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.admin.request('/review/1/reject', {
+            'csrf': self.admin.csrf, 'reason': 'Anexar foto legível'
+        })[0], 303)
+        code, page, _ = self.employee.request('/expenses/1/resubmit')
         self.assertEqual(code, 200)
         self.assertIn('Anexar foto legível'.encode(), page)
         self.assertIn(b'value="120,00"', page)
@@ -439,11 +472,23 @@ class AppTest(unittest.TestCase):
         self.assertEqual(invalid, 400)
         self.assertIn(b'name="original" value="1"', preserved)
 
+    def test_resubmit_is_forbidden_for_other_employees(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.admin.request('/review/1/reject', {
+            'csrf': self.admin.csrf, 'reason': 'Anexar foto legível'
+        })[0], 303)
         outsider = Client(self.server)
         outsider.login('other@test.local')
-        self.assertEqual(outsider.request(url)[0], 404)
+        self.assertEqual(outsider.request('/expenses/1/resubmit')[0], 404)
         self.assertEqual(self.submit(key='c', original=1, client=outsider)[0], 404)
 
+    def test_parallel_corrections_record_one_and_keep_history(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.admin.request('/review/1/reject', {
+            'csrf': self.admin.csrf, 'reason': 'Anexar foto legível'
+        })[0], 303)
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             corrections = list(pool.map(lambda key: self.submit('105', key, original=1), ['c', 'd']))
         self.assertEqual(sorted(reply[0] for reply in corrections), [303, 409])
@@ -483,6 +528,92 @@ class AppTest(unittest.TestCase):
         self.assertEqual(rows[0][1], 'Colaborador')
         ids = {row[0] for row in rows[1:]}
         self.assertIn('2', ids)
+
+    def test_multipart_accepts_extra_fields_up_to_new_limit(self):
+        self.credit()
+        extra = {f'extra{i}': 'x' for i in range(6)}
+        self.assertEqual(self.submit(**extra)[0], 303)
+
+    def test_unexpected_database_error_returns_500_page(self):
+        with app.database() as db:
+            db.execute('PRAGMA foreign_keys=OFF')
+            db.execute('DROP TABLE users')
+        status, body, _ = self.admin.request('/login', {'login_csrf': 'x', 'email': 'a@b.c', 'password': 'x'})
+        self.assertEqual(status, 500)
+        self.assertIn(b'Erro interno', body)
+
+    def test_foreign_host_is_rejected(self):
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
+        try:
+            connection.request('GET', '/', headers={'Host': 'exemplo.com'})
+            self.assertEqual(connection.getresponse().status, 421)
+        finally:
+            connection.close()
+
+    def test_allowed_origins_accept_only_the_configured_host(self):
+        self.assertEqual(app.allowed_origins('127.0.0.1', 8765), {
+            '127.0.0.1:8765': 'http://127.0.0.1:8765',
+            'localhost:8765': 'http://localhost:8765',
+        })
+        self.assertEqual(app.allowed_origins('192.168.0.10', 8765), {
+            '192.168.0.10:8765': 'http://192.168.0.10:8765',
+        })
+        origins = app.allowed_origins(app.ALL_INTERFACES, 8765)
+        self.assertIn('127.0.0.1:8765', origins)
+        self.assertIn('localhost:8765', origins)
+        self.assertNotIn('0.0.0.0:8765', origins)
+
+    def test_local_addresses_returns_only_non_loopback(self):
+        for address in app.local_addresses():
+            self.assertFalse(address.startswith('127.'))
+            socket.inet_aton(address)
+
+    def test_serve_rejects_invalid_host(self):
+        with (patch.object(sys, 'argv', ['app.py', 'serve', '--host', 'invalido']),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+              self.assertRaises(SystemExit)):
+            app.main()
+
+    def test_health_endpoint_was_removed(self):
+        self.assertEqual(self.admin.request('/health')[0], 404)
+
+    def test_access_log_page_is_admin_only_and_records_access(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.employee.request('/attachment/1')[0], 200)
+        self.assertEqual(self.employee.request('/admin/access-log')[0], 403)
+        status, body, _ = self.admin.request('/admin/access-log')
+        self.assertEqual(status, 200)
+        self.assertIn(b'Download de comprovante', body)
+        self.assertIn(b'Colaborador', body)
+        self.assertEqual(self.admin.request('/wallets/2')[0], 200)
+        _, body, _ = self.admin.request('/admin/access-log')
+        self.assertIn(b'Abertura de carteira', body)
+        self.assertEqual(self.admin.request('/expenses.csv')[0], 200)
+        _, body, _ = self.admin.request('/admin/access-log')
+        self.assertIn('Exportação de CSV'.encode(), body)
+
+
+class PdfStructureTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+
+    def write_pdf(self, name, with_js=False):
+        writer = PdfWriter()
+        writer.add_blank_page(612, 792)
+        if with_js:
+            writer._root_object[NameObject('/JS')] = TextStringObject('(app.alert(1))')
+        path = Path(self.folder.name) / name
+        with path.open('wb') as handle:
+            writer.write(handle)
+        return path
+
+    def test_pdf_with_orphan_js_is_rejected(self):
+        self.assertFalse(check_pdf_structure(self.write_pdf('js.pdf', with_js=True)))
+
+    def test_pdf_without_js_is_accepted(self):
+        self.assertTrue(check_pdf_structure(self.write_pdf('clean.pdf')))
 
 
 if __name__ == '__main__':

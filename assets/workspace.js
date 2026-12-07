@@ -73,6 +73,10 @@
     links[next].focus();
   });
 
+  // Aceita só URLs relativas ou http(s):// vindas do servidor; qualquer outro
+  // esquema (javascript:, data:, ...) é descartado antes de chegar a href/src.
+  const safeUrl = (value) => (typeof value === 'string'
+    && (value.startsWith('/') || value.startsWith('http://') || value.startsWith('https://')) ? value : '');
   const caption = drawer.querySelector('[data-drawer-caption]');
   const title = drawer.querySelector('[data-drawer-title]');
   const feedback = drawer.querySelector('[data-drawer-feedback]');
@@ -95,11 +99,16 @@
     feedback.textContent = 'Carregando despesa…';
     content.hidden = true;
     review.hidden = true;
-    openFull.href = button.dataset.peekFull;
+    openFull.href = safeUrl(button.dataset.peekFull) || '/expenses';
     drawer.showModal();
 
     try {
-      const response = await fetch(button.dataset.peek, {signal: controller.signal, mode: 'same-origin', redirect: 'error'});
+      const response = await fetch(button.dataset.peek, {signal: controller.signal, mode: 'same-origin', redirect: 'manual'});
+      if (response.type === 'opaqueredirect' || response.status === 401 || response.status === 403) {
+        // Sessão expirada: o servidor redireciona para o login.
+        window.location.assign('/login');
+        return;
+      }
       if (!response.ok) throw new Error('Prévia indisponível');
       const expense = await response.json();
       if (pending !== controller || !drawer.open) return;
@@ -114,13 +123,16 @@
         detail.textContent = value;
         return [term, detail];
       }));
-      receipt.hidden = !expense.attachment;
-      download.hidden = !expense.attachment;
-      image.hidden = !expense.image;
-      if (expense.image) image.src = expense.image;
-      if (expense.attachment) download.href = expense.attachment;
-      if (expense.review) {
-        review.href = expense.review;
+      const imageUrl = safeUrl(expense.image);
+      const attachmentUrl = safeUrl(expense.attachment);
+      const reviewUrl = safeUrl(expense.review);
+      receipt.hidden = !attachmentUrl;
+      download.hidden = !attachmentUrl;
+      image.hidden = !imageUrl;
+      if (imageUrl) image.src = imageUrl;
+      if (attachmentUrl) download.href = attachmentUrl;
+      if (reviewUrl) {
+        review.href = reviewUrl;
         review.hidden = false;
       }
       content.hidden = false;

@@ -5,6 +5,14 @@ Todos os cambios notáveis deste projeto serão documentados neste arquivo.
 O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/),
 e este projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Adicionado
+- Kanban da Revisão (`/review`) com as colunas Recebidas, Em análise e Decididas no mês, e triagem por arrastar-e-soltar (endpoint `POST /review/{id}/triage`)
+- Edição inline de valor e categoria na lista e no detalhe da despesa, só pelo financeiro e só para despesas pendentes (endpoint `POST /expenses/{id}/edit`)
+- Trilha de auditoria `access_log` e histórico de edições `expense_edits`
+- Avisos (toasts) de confirmação e erro nas ações do kanban e da edição inline
+
 ## [1.0.0] - 2026-11-27
 
 ### Adicionado

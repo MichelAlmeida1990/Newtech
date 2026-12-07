@@ -42,9 +42,11 @@ class Client:
         self.cookies = {}
         self.csrf = ''
 
-    def request(self, path, fields=None, attachment=None, origin=None):
+    def request(self, path, fields=None, attachment=None, origin=None, accept=None):
         connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
         headers = {'Cookie': '; '.join(f'{key}={value}' for key, value in self.cookies.items())}
+        if accept is not None:
+            headers['Accept'] = accept
         data = None
         if fields is not None:
             headers['Origin'] = origin or f'http://127.0.0.1:{self.server.server_port}'
@@ -470,6 +472,147 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b'Fechamento', body)
         self.assertEqual(self.employee.request('/closing')[0], 403)
+
+    def test_review_board_kanban_columns_and_triage(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        status, board, _ = self.admin.request('/review')
+        self.assertEqual(status, 200)
+        self.assertIn(b'data-kanban', board)
+        self.assertIn(b'Recebidas', board)
+        self.assertIn(b'Em an\xc3\xa1lise', board)
+        self.assertIn(b'Decididas no m\xc3\xaas', board)
+        self.assertIn(b'data-expense-id="1" data-column="received"', board)
+        self.assertIn(b'Mover para', board)
+        self.assertEqual(self.employee.request('/review')[0], 403)
+        status, body, _ = self.admin.request('/review/1/triage',
+                                             {'csrf': self.admin.csrf, 'target': 'analysis'},
+                                             accept='application/json')
+        self.assertEqual(status, 200)
+        record = json.loads(body)
+        self.assertTrue(record['changed'])
+        self.assertTrue(record['triaged'])
+        self.assertEqual(record['column'], 'analysis')
+        with app.database() as db:
+            self.assertEqual(db.execute('SELECT triaged FROM expenses WHERE id=1').fetchone()[0], 1)
+            self.assertIsNotNone(db.execute("SELECT id FROM access_log WHERE action='expense_triage' AND target_id=1").fetchone())
+        status, board, _ = self.admin.request('/review')
+        self.assertIn(b'data-expense-id="1" data-column="analysis"', board)
+        status, body, _ = self.admin.request('/review/1/triage',
+                                             {'csrf': self.admin.csrf, 'target': 'analysis'},
+                                             accept='application/json')
+        self.assertFalse(json.loads(body)['changed'])
+        status, _, location = self.admin.request('/review/1/triage',
+                                                 {'csrf': self.admin.csrf, 'target': 'received'})
+        self.assertEqual(status, 303)
+        self.assertTrue(location.startswith('/review?notice='))
+        status, board, _ = self.admin.request(location.split('#')[0])
+        self.assertIn('movida para Recebidas', board.decode())
+        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
+        with app.database() as db:
+            self.assertEqual(db.execute('SELECT triaged FROM expenses WHERE id=1').fetchone()[0], 0)
+        status, board, _ = self.admin.request('/review')
+        self.assertIn(b'data-expense-id="1" data-column="decided"', board)
+
+    def test_triage_endpoint_rejects_bad_requests(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        base = {'csrf': self.admin.csrf}
+        status, _, _ = self.admin.request('/review/1/triage', {**base, 'target': 'decided'},
+                                          accept='application/json')
+        self.assertEqual(status, 400)
+        status, _, _ = self.admin.request('/review/1/triage', {'target': 'analysis'},
+                                          accept='application/json')
+        self.assertEqual(status, 403)
+        status, _, _ = self.employee.request('/review/1/triage',
+                                             {'csrf': self.employee.csrf, 'target': 'analysis'},
+                                             accept='application/json')
+        self.assertEqual(status, 403)
+        status, _, _ = self.admin.request('/review/999/triage', {**base, 'target': 'analysis'},
+                                          accept='application/json')
+        self.assertEqual(status, 404)
+        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
+        status, _, _ = self.admin.request('/review/1/triage', {**base, 'target': 'analysis'},
+                                          accept='application/json')
+        self.assertEqual(status, 409)
+
+    def test_inline_edit_endpoint_updates_value_and_category(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        base = {'csrf': self.admin.csrf}
+        status, body, _ = self.admin.request('/expenses/1/edit', {**base, 'amount': '150,00'},
+                                             accept='application/json')
+        self.assertEqual(status, 200)
+        record = json.loads(body)
+        self.assertTrue(record['changed'])
+        self.assertEqual(record['cents'], 15000)
+        self.assertEqual(record['value'], 'R$ 150,00')
+        with app.database() as db:
+            self.assertEqual(db.execute('SELECT cents FROM expenses WHERE id=1').fetchone()[0], 15000)
+            edit = db.execute('SELECT old_cents, new_cents, old_category, new_category FROM expense_edits WHERE expense_id=1').fetchone()
+            self.assertEqual(tuple(edit), (12000, 15000, 'Pedágio', 'Pedágio'))
+            self.assertIsNotNone(db.execute("SELECT id FROM access_log WHERE action='expense_edit' AND target_id=1").fetchone())
+        self.assertEqual(self.balances(), (50000, 50000 - 15000))
+        status, body, _ = self.admin.request('/expenses/1/edit', {**base, 'category': 'Refeição'},
+                                             accept='application/json')
+        self.assertEqual(json.loads(body)['category'], 'Refeição')
+        status, body, _ = self.admin.request('/expenses/1/edit', {**base, 'category': 'Refeição'},
+                                             accept='application/json')
+        self.assertFalse(json.loads(body)['changed'])
+        status, detail, _ = self.admin.request('/expenses/1')
+        self.assertIn('Última edição por Financeiro', detail.decode())
+
+    def test_inline_edit_endpoint_rejects_bad_requests(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        base = {'csrf': self.admin.csrf}
+        status, _, _ = self.admin.request('/expenses/1/edit', {**base, 'amount': '0'},
+                                          accept='application/json')
+        self.assertEqual(status, 400)
+        status, _, _ = self.admin.request('/expenses/1/edit', {**base, 'amount': 'abc'},
+                                          accept='application/json')
+        self.assertEqual(status, 400)
+        status, _, _ = self.admin.request('/expenses/1/edit', {**base, 'category': 'Viagem'},
+                                          accept='application/json')
+        self.assertEqual(status, 400)
+        status, _, _ = self.admin.request('/expenses/1/edit', {**base},
+                                          accept='application/json')
+        self.assertEqual(status, 400)
+        status, _, _ = self.admin.request('/expenses/1/edit', {'amount': '150'},
+                                          accept='application/json')
+        self.assertEqual(status, 403)
+        status, _, _ = self.employee.request('/expenses/1/edit',
+                                             {'csrf': self.employee.csrf, 'amount': '150'},
+                                             accept='application/json')
+        self.assertEqual(status, 403)
+        status, _, _ = self.admin.request('/expenses/999/edit', {**base, 'amount': '150'},
+                                          accept='application/json')
+        self.assertEqual(status, 404)
+        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
+        status, _, _ = self.admin.request('/expenses/1/edit', {**base, 'amount': '150'},
+                                          accept='application/json')
+        self.assertEqual(status, 409)
+
+    def test_inline_edit_markup_only_for_pending_admin_rows(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        status, detail, _ = self.admin.request('/expenses/1')
+        self.assertIn(b'data-inline-edit="amount" data-expense-id="1"', detail)
+        status, listing, _ = self.employee.request('/expenses')
+        self.assertNotIn(b'data-inline-edit=', listing)
+        status, listing, _ = self.admin.request('/expenses')
+        self.assertIn(b'data-inline-edit="amount" data-expense-id="1"', listing)
+        self.assertIn(b'data-inline-edit="category" data-expense-id="1"', listing)
+        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
+        status, listing, _ = self.admin.request('/expenses')
+        self.assertNotIn(b'data-inline-edit="amount" data-expense-id="1"', listing)
+
+    def test_legacy_database_gains_triage_column_on_first_connection(self):
+        with app.database() as db:
+            db.execute('ALTER TABLE expenses DROP COLUMN triaged')
+        with app.database() as db:
+            columns = {row[1] for row in db.execute('PRAGMA table_info(expenses)')}
+        self.assertIn('triaged', columns)
 
     def test_closing_csv_export(self):
         self.credit()

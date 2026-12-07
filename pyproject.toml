@@ -47,9 +47,8 @@ ignore_missing_imports = true
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-select = ["E", "F", "W", "B", "I", "N", "C", "UP", "PI", "S", "BLE", "RET"]
+select = ["E", "F", "W", "B", "I", "N", "C", "UP", "PIE", "S", "BLE", "RET"]
 ignore = ["E501", "B008", "N802", "N803", "N806", "N815", "N816", "N817"]
 
 [tool.ruff.isort]
 known-first-party = ["newtech"]
-profile = "black"

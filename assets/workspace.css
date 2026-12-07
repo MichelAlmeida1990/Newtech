@@ -260,7 +260,7 @@ kbd {
 }
 .peek-button:hover { background: #fff1e9; color: #8b3d1c; border-color: #e4c9ba; }
 
-.command-dialog, .record-drawer {
+.command-dialog, .record-drawer, .shortcuts-dialog {
   border: 1px solid #a9bdd3;
   background: var(--surf);
   color: var(--ink);
@@ -274,7 +274,7 @@ kbd {
   padding: 1.2rem;
   border-radius: 18px;
 }
-.command-dialog::backdrop, .record-drawer::backdrop {
+.command-dialog::backdrop, .record-drawer::backdrop, .shortcuts-dialog::backdrop {
   background: #101d38a1;
   backdrop-filter: blur(3px);
 }
@@ -345,6 +345,34 @@ kbd {
 ::view-transition-old(workspace-content) { animation: workspace-out 120ms ease-in both; }
 ::view-transition-new(workspace-content) { animation: workspace-in 210ms var(--ease-out) both; }
 .command-dialog[open] { animation: command-in 190ms var(--ease-out) both; }
+.shortcuts-dialog {
+  inset: min(12vh, 8rem) 0 auto;
+  margin: 0 auto;
+  width: min(92vw, 480px);
+  max-height: 80dvh;
+  padding: 1.2rem;
+  border-radius: 18px;
+}
+.shortcuts-dialog[open] { animation: command-in 190ms var(--ease-out) both; }
+.shortcuts-table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.shortcuts-table td { padding: .45rem .2rem; border-bottom: 1px solid var(--line); }
+.shortcuts-table tr:last-child td { border-bottom: 0; }
+.shortcuts-table td:first-child { white-space: nowrap; padding-right: .8rem; }
+.command-footer { margin-top: .7rem; color: var(--muted); font-size: .83rem; }
+.link-button { border: 0; background: transparent; color: var(--accent); font: inherit; font-weight: 700; padding: 0; text-decoration: underline; text-underline-offset: .18em; cursor: pointer; }
+.link-button:hover { color: var(--accent-hover); }
+.skeleton-page { display: grid; gap: .8rem; }
+.skeleton { border-radius: 8px; background: #c9d9eb; animation: skeleton-pulse 1.2s ease-in-out infinite alternate; }
+.skeleton-title { height: 2.4rem; width: min(22rem, 70%); }
+.skeleton-line { height: 1rem; }
+.skeleton-line.short { width: 55%; }
+.skeleton-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .9rem; }
+.skeleton-card { height: 6.5rem; }
+.skeleton-block { height: 12rem; }
+.skeleton-status { color: var(--muted); font-size: .86rem; }
+.content-fade { animation: content-fade-in 150ms ease-out both; }
+@keyframes skeleton-pulse { from { opacity: .55; } to { opacity: 1; } }
+@keyframes content-fade-in { from { opacity: 0; } to { opacity: 1; } }
 .record-drawer[open] { animation: drawer-in 235ms var(--ease-out) both; }
 .button, .main-nav a, .summary-card, .command-trigger, .peek-button { transition: color 130ms ease, background-color 130ms ease, border-color 130ms ease, box-shadow 160ms ease, transform 175ms var(--ease-out); }
 @media (hover: hover) {
@@ -381,7 +409,8 @@ kbd {
 }
 @media (prefers-reduced-motion: reduce) {
   @view-transition { navigation: none; }
-  .command-dialog[open], .record-drawer[open],
+  .command-dialog[open], .record-drawer[open], .shortcuts-dialog[open],
   ::view-transition-old(workspace-content), ::view-transition-new(workspace-content) { animation: none; }
+  .skeleton, .content-fade { animation: none; }
   .button, .main-nav a, .summary-card, .command-trigger, .peek-button { transition: none; transform: none; }
 }

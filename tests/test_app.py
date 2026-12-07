@@ -484,6 +484,43 @@ class AppTest(unittest.TestCase):
         ids = {row[0] for row in rows[1:]}
         self.assertIn('2', ids)
 
+    def test_live_summary_and_drop_zone_on_new_expense(self):
+        self.credit()
+        status, page, _ = self.employee.request('/expenses/new')
+        self.assertEqual(status, 200)
+        self.assertIn(b'data-live-summary', page)
+        self.assertIn(b'data-available-cents="50000"', page)
+        self.assertIn(b'data-reserved-cents="0"', page)
+        self.assertIn(b'data-summary-amount', page)
+        self.assertIn(b'data-summary-after', page)
+        self.assertIn(b'data-summary-reserved', page)
+        self.assertIn(b'Vai para a fila de Revis', page)
+        self.assertIn(b'data-drop-zone', page)
+        self.assertIn(b'data-drop-hint', page)
+        self.assertEqual(self.submit()[0], 303)
+        _, page, _ = self.employee.request('/expenses/new')
+        self.assertIn(b'data-available-cents="38000"', page)
+        self.assertIn(b'data-reserved-cents="12000"', page)
+        self.assertIn(b'R$ 380,00', page)
+        self.assertIn(b'R$ 120,00', page)
+
+    def test_shortcuts_dialog_lists_role_shortcuts(self):
+        admin_page = self.admin.request('/')[1]
+        self.assertIn(b'data-shortcuts-dialog', admin_page)
+        self.assertIn(b'data-shortcuts-trigger', admin_page)
+        self.assertIn(b'G, depois F', admin_page)
+        self.assertNotIn(b'G, depois N', admin_page)
+        employee_page = self.employee.request('/')[1]
+        self.assertIn(b'data-shortcuts-dialog', employee_page)
+        self.assertIn(b'G, depois N', employee_page)
+        self.assertNotIn(b'G, depois F', employee_page)
+
+    def test_skeleton_template_is_present_for_navigation(self):
+        page = self.employee.request('/')[1]
+        self.assertIn(b'data-skeleton-template', page)
+        self.assertIn(b'class="skeleton-page"', page)
+        self.assertIn(b'Carregando', page)
+
 
 if __name__ == '__main__':
     unittest.main()

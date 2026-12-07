@@ -1,4 +1,70 @@
 (() => {
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /* I5 — toasts: avisos de operação ([data-toast]) viram toasts fixos. */
+  function setupToasts() {
+    const notices = [...document.querySelectorAll('[data-toast]')];
+    if (!notices.length) return;
+    const stack = document.createElement('div');
+    stack.className = 'toast-stack';
+    stack.setAttribute('aria-live', 'polite');
+    document.body.appendChild(stack);
+    for (const notice of notices) {
+      const toast = document.createElement('div');
+      toast.className = 'toast' + (notice.dataset.toast === 'error' ? ' toast-error' : '');
+      toast.setAttribute('role', 'status');
+      const dot = document.createElement('span');
+      dot.className = 'toast-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      const text = document.createElement('span');
+      text.className = 'toast-text';
+      text.textContent = notice.textContent.trim();
+      const close = document.createElement('button');
+      close.type = 'button';
+      close.className = 'toast-close';
+      close.setAttribute('aria-label', 'Fechar aviso');
+      close.textContent = '×';
+      toast.append(dot, text, close);
+      stack.appendChild(toast);
+      notice.remove();
+      const dismiss = () => {
+        toast.classList.add('toast-leaving');
+        window.setTimeout(() => toast.remove(), 220);
+      };
+      close.addEventListener('click', dismiss);
+      window.setTimeout(dismiss, 6000);
+    }
+  }
+
+  /* I4 — KPIs animados na carga (contagem progressiva), com fallback estático. */
+  function formatMoney(cents) {
+    return 'R$ ' + (cents / 100).toLocaleString('pt-BR', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  }
+  function setupCountUp() {
+    const nodes = [...document.querySelectorAll('[data-count-up]')];
+    if (!nodes.length || reduceMotion) return;
+    for (const node of nodes) {
+      const target = Number(node.dataset.value);
+      if (!Number.isFinite(target)) continue;
+      const format = node.dataset.format === 'money'
+        ? formatMoney
+        : (value) => value.toLocaleString('pt-BR');
+      const duration = 650;
+      const start = performance.now();
+      const tick = (now) => {
+        const progress = Math.min((now - start) / duration, 1);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        node.textContent = format(Math.round(target * eased));
+        if (progress < 1) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    }
+  }
+
+  setupToasts();
+  setupCountUp();
+
+  /* Diálogo de comando (Ctrl K) e prévia da despesa (drawer). */
   const command = document.querySelector('[data-command-dialog]');
   const drawer = document.querySelector('[data-expense-drawer]');
   if (!command || !drawer || typeof command.showModal !== 'function') return;

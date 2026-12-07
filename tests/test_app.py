@@ -366,8 +366,8 @@ class AppTest(unittest.TestCase):
         today = app.dt.datetime.now(app.SAO_PAULO).date().isoformat()
         self.assertEqual(self.submit(day=today)[0], 303)
         self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
-        weekly = self.admin.request('/')[1]
-        month = self.employee.request('/?period=28')[1]
+        weekly = self.admin.request('/?period=7')[1]
+        month = self.employee.request('/')[1]
         self.assertEqual(weekly.count(b'class="trend-column"'), 7)
         self.assertEqual(month.count(b'class="trend-column"'), 4)
         self.assertIn(b'class="trend-total">R$ 120,00', month)
@@ -483,6 +483,74 @@ class AppTest(unittest.TestCase):
         self.assertEqual(rows[0][1], 'Colaborador')
         ids = {row[0] for row in rows[1:]}
         self.assertIn('2', ids)
+
+    def test_review_kanban_columns_by_receipt_and_decision(self):
+        self.credit()
+        self.assertEqual(self.submit(key='b', attachment=b'%PDF-1.4\r\n%%EOF')[0], 303)
+        self.assertEqual(self.submit(key='c')[0], 303)
+        status, before, _ = self.admin.request('/review')
+        self.assertEqual(status, 200)
+        analyzing = re.search(rb'data-column="analyzing".*?</section>', before, re.S)[0]
+        self.assertIn(b'#2', analyzing)
+        self.assertIn(b'href="/review/2/approve?return_to=%2Freview"', analyzing)
+        self.assertEqual(self.admin.request('/review/2/approve', dict(csrf=self.admin.csrf))[0], 303)
+        status, body, _ = self.admin.request('/review')
+        self.assertEqual(status, 200)
+        self.assertEqual(self.employee.request('/review')[0], 403)
+        for column in (b'data-column="received"', b'data-column="analyzing"', b'data-column="decided"'):
+            self.assertIn(column, body)
+        received = re.search(rb'data-column="received".*?</section>', body, re.S)[0]
+        decided = re.search(rb'data-column="decided".*?</section>', body, re.S)[0]
+        self.assertIn(b'#1', received)
+        self.assertNotIn(b'#2', received)
+        self.assertIn(b'#2', decided)
+        self.assertIn('Comprovante em verificação'.encode(), received)
+
+    def test_layout_v2_instant_search_kpis_toasts_and_cascade(self):
+        fields = self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        status, dashboard, _ = self.employee.request('/')
+        self.assertEqual(status, 200)
+        self.assertIn(b'data-count-up', dashboard)
+        self.assertIn(b'data-value="38000"', dashboard)
+        self.assertIn(b'data-format="money"', dashboard)
+        self.assertIn('Fluxo do mês'.encode(), dashboard)
+        status, wallet, _ = self.employee.request('/wallets/2')
+        self.assertEqual(status, 200)
+        self.assertIn(b'data-value="50000"', wallet)
+        status, expenses, _ = self.admin.request('/expenses')
+        self.assertEqual(status, 200)
+        self.assertIn(b'data-instant-search', expenses)
+        self.assertIn(b'data-filter-list="expenses"', expenses)
+        self.assertIn(b'data-filter-count="expenses"', expenses)
+        self.assertIn(b'data-filter-empty="expenses"', expenses)
+        self.assertIn(b'data-status-filter="Pendente"', expenses)
+        status, review, _ = self.admin.request('/review')
+        self.assertEqual(status, 200)
+        self.assertIn(b'data-filter-list="review"', review)
+        self.assertIn(b'data-instant-search', review)
+        _, closing, _ = self.admin.request('/closing')
+        self.assertIn(b'cascade-card', closing)
+        self.assertIn(b'Saldo inicial', closing)
+        self.assertIn(b'Saldo final', closing)
+        status, _, location = self.admin.request('/credit', fields)
+        self.assertEqual(status, 303)
+        _, noticed, _ = self.admin.request(location.split('#')[0])
+        self.assertIn(b'data-toast="success"', noticed)
+
+    def test_layout_v2_fonts_embedded_with_font_src(self):
+        status, stylesheet, _ = self.admin.request('/style.css')
+        self.assertEqual(status, 200)
+        self.assertIn(b'data:font/woff2;base64,', stylesheet)
+        self.assertIn(b'font-weight: 100 1000', stylesheet)
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
+        try:
+            connection.request('GET', '/')
+            response = connection.getresponse()
+            response.read()
+            self.assertIn("font-src 'self' data:", response.getheader('Content-Security-Policy'))
+        finally:
+            connection.close()
 
 
 if __name__ == '__main__':

@@ -117,3 +117,50 @@
   .record-drawer, .command-dialog[open],
   ::view-transition-old(workspace-content), ::view-transition-new(workspace-content) { transition: none !important; animation: none !important; }
 }
+
+/* Kanban da Revisão (I2) */
+.kanban { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; align-items: start; }
+.kanban-column { background: #e6edf6; border: 1px solid var(--line); border-radius: 12px; padding: .85rem; transition: border-color 150ms ease, opacity 150ms ease; }
+.kanban-column h2 { font-size: .95rem; margin: 0 0 .7rem; }
+.kanban-count { display: inline-block; min-width: 1.4rem; padding: .05rem .4rem; border-radius: 999px; background: #d5e2f1; color: #344a63; font-size: .8rem; text-align: center; }
+.kanban-column.dimmed { opacity: .55; }
+.kanban-column.drop-target { border-color: var(--accent); box-shadow: 0 0 0 2px #a0441e33; }
+.kanban-list { list-style: none; margin: 0; padding: 0; display: grid; gap: .65rem; min-height: 4rem; }
+.kanban-card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: .7rem .8rem; box-shadow: 0 1px 2px #1b2d4110; }
+.kanban-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kanban-card.dragging { transform: rotate(2deg); box-shadow: 0 10px 24px #172b4233; opacity: .92; }
+.kanban-handle { cursor: grab; color: var(--muted); font-size: 1.05rem; line-height: 1; float: right; touch-action: none; }
+.kanban-handle:active { cursor: grabbing; }
+.kanban-card-body a { font-weight: 700; }
+.kanban-card-body p { margin: .25rem 0; color: var(--muted); font-size: .86rem; }
+.kanban-card-body strong { font-size: 1.02rem; }
+.kanban-receipt { font-size: .8rem; }
+.kanban-duplicate { display: inline-block; margin-top: .3rem; padding: .1rem .45rem; border-radius: 999px; background: #f7e8c9; color: #634110; font-size: .76rem; font-weight: 700; }
+.kanban-move { margin-top: .55rem; }
+.kanban-move summary { cursor: pointer; color: var(--accent); font-size: .84rem; font-weight: 700; }
+.kanban-move-options { display: grid; gap: .4rem; margin-top: .5rem; }
+.kanban-move-options .button { min-height: 34px; font-size: .82rem; }
+.kanban-hint { color: var(--muted); font-size: .82rem; }
+.kanban-help { color: var(--muted); font-size: .86rem; }
+
+/* Edição inline (I3) */
+[data-inline-edit] { cursor: pointer; }
+[data-inline-edit]:hover { background: #f7ebe4; }
+[data-inline-edit]:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+[data-inline-edit] input, [data-inline-edit] select { width: 100%; min-height: 34px; padding: .3rem .45rem; border: 1.5px solid var(--accent); border-radius: 6px; background: #fff; font: inherit; }
+
+/* Toasts (I5, dependência de I2/I3) */
+.toasts { position: fixed; right: 1rem; bottom: 1rem; z-index: 60; display: grid; gap: .5rem; max-width: min(22rem, calc(100vw - 2rem)); }
+.toast { display: flex; align-items: center; gap: .6rem; padding: .7rem .9rem; border-radius: 10px; background: #182020; color: #fff; font-size: .88rem; box-shadow: 0 8px 22px #101e2e55; }
+.toast-dot { flex: 0 0 .55rem; width: .55rem; height: .55rem; border-radius: 50%; background: #3fae6a; }
+.toast-info .toast-dot { background: #f2bf4e; }
+.toast-error .toast-dot { background: #d95b5b; }
+.toast-close { margin-left: auto; border: 0; background: transparent; color: #fff; font-size: 1.1rem; line-height: 1; cursor: pointer; padding: .1rem .3rem; }
+
+@media (max-width: 900px) {
+  .kanban { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .kanban-column, .kanban-card { transition: none; }
+  .kanban-card.dragging { transform: none; }
+}

@@ -26,6 +26,8 @@
 - KPIs animados na carga do dashboard (contagem progressiva, com valor
   estático sem JavaScript e respeito a `prefers-reduced-motion`)
 - Toasts de confirmação e erro no lugar das mensagens estáticas de operação
+- Triagem no kanban por arrastar-e-soltar (endpoint `POST /review/{id}/triage`, idempotente) e edição inline de valor e categoria na lista e no detalhe da despesa, só pelo financeiro e só para despesas pendentes (endpoint `POST /expenses/{id}/edit`)
+- Registros em `access_log` das ações de triagem e edição inline, e histórico de edições em `expense_edits` (imutável, com trigger)
 - Cascata do fluxo no Fechamento (Saldo inicial → Adiantamentos → Despesas
   aprovadas → Ajustes → Saldo final)
 - Gráfico de gastos com padrão de 4 semanas e opção de 7 dias (`/?period=7`)

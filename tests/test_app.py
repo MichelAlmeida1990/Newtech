@@ -18,8 +18,10 @@ from urllib.parse import urlencode
 
 from PIL import Image
 
-from newtech import app
+from newtech import app, totp
 from newtech.reporting import closing_period, closing_rows, operational_date
+
+MFA_TEST_SECRET = 'JBSWY3DPEHPK3PXP'  # noqa: S105 — segredo de teste (base32 de "Hello!"), não é senha
 
 
 class MigrationGuardTest(unittest.TestCase):
@@ -76,11 +78,29 @@ class Client:
         status, _, _ = self.request('/login', {'email': email, 'password': password, 'login_csrf': challenge})
         return status
 
-    def login(self, email):
+    def login(self, email, mfa_secret=None):
         status = self.login_status(email, 'test-password')
         if status != 303:
             raise AssertionError(f'Login failed: {status}')
-        _, body, _ = self.request('/')
+        status, body, location = self.request('/login/mfa')
+        if status == 200:
+            if mfa_secret is None:
+                raise AssertionError('Second factor required but no secret given')
+            challenge = re.search(rb'name="login_csrf" value="([a-f0-9]+)"', body)[1].decode()
+            for step in (totp.counter(), totp.counter() + 1):
+                code = totp.code_at(mfa_secret, step)
+                status, _, _ = self.request('/login/mfa', {'code': code, 'login_csrf': challenge})
+                if status == 303:
+                    break
+            if status != 303:
+                raise AssertionError(f'MFA failed: {status}')
+            _, body, _ = self.request('/')
+        elif status == 303 and location == '/account/mfa/setup':
+            _, body, _ = self.request('/account/mfa/setup')
+        elif status == 303:
+            _, body, _ = self.request('/')
+        else:
+            raise AssertionError(f'Unexpected login step: {status}')
         self.csrf = re.search(rb'name="csrf" value="([a-f0-9]+)"', body)[1].decode()
 
 
@@ -94,11 +114,12 @@ class AppTest(unittest.TestCase):
         with app.database() as db:
             db.executescript(app.SCHEMA)
             password = app.password_hash('test-password')
-            db.executemany('INSERT INTO users VALUES(?,?,?,?,?)', [
-                (1, 'fin@test.local', 'Financeiro', password, 1),
-                (2, 'field@test.local', 'Colaborador', password, 0),
-                (3, 'other@test.local', '=Nome de teste', password, 0),
+            db.executemany('INSERT INTO users(email,name,password,admin) VALUES(?,?,?,?)', [
+                ('fin@test.local', 'Financeiro', password, 1),
+                ('field@test.local', 'Colaborador', password, 0),
+                ('other@test.local', '=Nome de teste', password, 0),
             ])
+            db.execute("UPDATE users SET mfa_secret=?, mfa_enabled=1 WHERE email='fin@test.local'", (MFA_TEST_SECRET,))
         self.server = app.ThreadingHTTPServer(('127.0.0.1', 0), app.App)
         self.addCleanup(self.server.server_close)
         host = f'127.0.0.1:{self.server.server_port}'
@@ -108,7 +129,7 @@ class AppTest(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.shutdown)
         self.admin, self.employee = Client(self.server), Client(self.server)
-        self.admin.login('fin@test.local')
+        self.admin.login('fin@test.local', MFA_TEST_SECRET)
         self.employee.login('field@test.local')
 
     def credit(self, cents='500', key='a'):
@@ -181,7 +202,7 @@ class AppTest(unittest.TestCase):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
         second = Client(self.server)
-        second.login('fin@test.local')
+        second.login('fin@test.local', MFA_TEST_SECRET)
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             approve = pool.submit(self.admin.request, '/review/1/approve', {'csrf': self.admin.csrf})
             reject = pool.submit(second.request, '/review/1/reject', {'csrf': second.csrf, 'reason': 'Conferência'})
@@ -589,10 +610,11 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn(b'segundo aprovador', body)
         with app.database() as db:
-            db.execute("INSERT INTO users VALUES(4,'fin2@test.local','Financeiro 2',?,1)",
+            db.execute("INSERT INTO users(id,email,name,password,admin) VALUES(4,'fin2@test.local','Financeiro 2',?,1)",
                        (app.password_hash('test-password'),))
+            db.execute("UPDATE users SET mfa_secret=?, mfa_enabled=1 WHERE email='fin2@test.local'", (MFA_TEST_SECRET,))
         second = Client(self.server)
-        second.login('fin2@test.local')
+        second.login('fin2@test.local', MFA_TEST_SECRET)
         self.assertEqual(second.request('/review/1/approve', {'csrf': second.csrf})[0], 303)
         with app.database() as db:
             self.assertEqual(db.execute("SELECT status FROM expenses WHERE id=1").fetchone()[0], 'Aprovada')
@@ -687,7 +709,7 @@ class ReportingValidationTest(unittest.TestCase):
         connection = sqlite3.connect(':memory:')
         connection.row_factory = sqlite3.Row
         connection.executescript(app.SCHEMA)
-        connection.execute("INSERT INTO users VALUES(1,'a@test.local','A',?,0)", (app.password_hash('x' * 12),))
+        connection.execute("INSERT INTO users(id,email,name,password,admin) VALUES(1,'a@test.local','A',?,0)", (app.password_hash('x' * 12),))
         connection.execute("INSERT INTO ledger(user_id,actor,cents,note,created_at) VALUES(1,1,10000,'teste','2026-11-26 05:00:00')")
         plain = closing_rows(connection, '2026-11-26 03:00:00', '2026-11-27 03:00:00')
         variant = closing_rows(connection, '2026-11-26T03:00:00', '2026-11-27T03:00:00.000')
@@ -701,6 +723,211 @@ class ReportingValidationTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             operational_date('não é data')
+
+
+class MfaTest(unittest.TestCase):
+    """Fluxo de verificação em duas etapas (TOTP) para administradores."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        previous = app.DB
+        self.addCleanup(setattr, app, 'DB', previous)
+        app.DB = Path(self.folder.name) / 'test.sqlite3'
+        with app.database() as db:
+            db.executescript(app.SCHEMA)
+            password = app.password_hash('test-password')
+            db.executemany('INSERT INTO users(email,name,password,admin) VALUES(?,?,?,?)', [
+                ('fin@test.local', 'Financeiro', password, 1),
+                ('field@test.local', 'Colaborador', password, 0),
+            ])
+        self.server = app.ThreadingHTTPServer(('127.0.0.1', 0), app.App)
+        self.addCleanup(self.server.server_close)
+        host = f'127.0.0.1:{self.server.server_port}'
+        self.server.origins = {host: 'http://' + host}
+        self.server.login_lock = threading.Lock()
+        self.server.login_attempts = {}
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+        self.admin, self.employee = Client(self.server), Client(self.server)
+
+    def enroll_admin(self, client=None):
+        """Completa o cadastro obrigatório de MFA do admin; devolve (segredo, códigos)."""
+        client = client or self.admin
+        status, body, _ = client.request('/account/mfa/setup')
+        if status != 200:
+            client.login('fin@test.local')
+            status, body, _ = client.request('/account/mfa/setup')
+        self.assertEqual(status, 200)
+        secret = re.search(rb'Segredo: <code>([A-Z2-7]+)</code>', body)[1].decode()
+        code = totp.code_at(secret, totp.counter())
+        status, body, _ = client.request('/account/mfa/setup', {'csrf': client.csrf, 'code': code})
+        self.assertEqual(status, 200)
+        self.assertIn('Códigos de recuperação'.encode(), body)
+        codes = [match.decode() for match in re.findall(rb'<li><code>([0-9]{4}-[0-9]{4})</code></li>', body)]
+        self.assertEqual(len(codes), 8)
+        return secret, codes
+
+    def mfa_step(self, client, code):
+        status, body, _ = client.request('/login/mfa')
+        self.assertEqual(status, 200)
+        challenge = re.search(rb'name="login_csrf" value="([a-f0-9]+)"', body)[1].decode()
+        return client.request('/login/mfa', {'code': code, 'login_csrf': challenge})
+
+    def test_admin_without_mfa_is_forced_to_enroll(self):
+        self.admin.login('fin@test.local')
+        for path in ('/', '/expenses', '/closing', '/wallets'):
+            status, _, location = self.admin.request(path)
+            self.assertEqual(status, 303)
+            self.assertEqual(location, '/account/mfa/setup')
+        status, body, _ = self.admin.request('/account/mfa/setup')
+        self.assertEqual(status, 200)
+        secret = re.search(rb'Segredo: <code>([A-Z2-7]+)</code>', body)[1].decode()
+        self.assertIn(b'otpauth://totp/', body)
+        status, body, _ = self.admin.request('/account/mfa/setup', {'csrf': self.admin.csrf, 'code': '000000'})
+        self.assertEqual(status, 400)
+        self.assertIn('Código inválido'.encode(), body)
+        secret, codes = self.enroll_admin()
+        status, body, _ = self.admin.request('/')
+        self.assertEqual(status, 200)
+        self.assertIn(b'Vis\xc3\xa3o geral', body)
+        with app.database() as db:
+            row = db.execute('SELECT mfa_secret, mfa_enabled, mfa_last_counter FROM users WHERE id=1').fetchone()
+            self.assertEqual(row['mfa_enabled'], 1)
+            self.assertEqual(row['mfa_secret'], secret)
+            self.assertIsNotNone(row['mfa_last_counter'])
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM recovery_codes WHERE user_id=1 AND used=0').fetchone()[0], 8)
+
+    def test_second_factor_and_replay_rejected(self):
+        secret, _ = self.enroll_admin()
+        client = Client(self.server)
+        self.assertEqual(client.login_status('fin@test.local', 'test-password'), 303)
+        code = totp.code_at(secret, totp.counter() + 1)
+        status, _, location = self.mfa_step(client, code)
+        self.assertEqual(status, 303)
+        self.assertEqual(location, '/')
+        self.assertIn(b'Vis\xc3\xa3o geral', client.request('/')[1])
+        other = Client(self.server)
+        self.assertEqual(other.login_status('fin@test.local', 'test-password'), 303)
+        status, body, _ = self.mfa_step(other, code)
+        self.assertEqual(status, 401)
+        self.assertIn('Código inválido'.encode(), body)
+
+    def test_wrong_code_is_rejected(self):
+        secret, _ = self.enroll_admin()
+        client = Client(self.server)
+        self.assertEqual(client.login_status('fin@test.local', 'test-password'), 303)
+        status, body, _ = self.mfa_step(client, '000000')
+        self.assertEqual(status, 401)
+        self.assertIn('Código inválido'.encode(), body)
+        code = totp.code_at(secret, totp.counter() + 1)
+        status, _, location = self.mfa_step(client, code)
+        self.assertEqual(status, 303)
+        self.assertEqual(location, '/')
+
+    def test_recovery_code_works_once(self):
+        _, codes = self.enroll_admin()
+        client = Client(self.server)
+        self.assertEqual(client.login_status('fin@test.local', 'test-password'), 303)
+        status, _, location = self.mfa_step(client, codes[0])
+        self.assertEqual(status, 303)
+        self.assertEqual(location, '/')
+        with app.database() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM recovery_codes WHERE user_id=1 AND used=1').fetchone()[0], 1)
+        other = Client(self.server)
+        self.assertEqual(other.login_status('fin@test.local', 'test-password'), 303)
+        status, body, _ = self.mfa_step(other, codes[0])
+        self.assertEqual(status, 401)
+        self.assertIn('Código inválido'.encode(), body)
+
+    def test_mfa_code_rate_limit(self):
+        self.enroll_admin()
+        client = Client(self.server)
+        self.assertEqual(client.login_status('fin@test.local', 'test-password'), 303)
+        status, body, _ = client.request('/login/mfa')
+        self.assertEqual(status, 200)
+        challenge = re.search(rb'name="login_csrf" value="([a-f0-9]+)"', body)[1].decode()
+        for _ in range(7):
+            status, _, _ = client.request('/login/mfa', {'code': '000000', 'login_csrf': challenge})
+            self.assertEqual(status, 401)
+        status, _, _ = client.request('/login/mfa', {'code': '000000', 'login_csrf': challenge})
+        self.assertEqual(status, 429)
+
+    def test_mfa_page_without_challenge_redirects(self):
+        client = Client(self.server)
+        status, _, location = client.request('/login/mfa')
+        self.assertEqual((status, location), (303, '/'))
+
+    def test_expired_challenge_is_rejected(self):
+        self.enroll_admin()
+        client = Client(self.server)
+        self.assertEqual(client.login_status('fin@test.local', 'test-password'), 303)
+        with app.database() as db:
+            db.execute('UPDATE mfa_challenges SET expires=unixepoch()-1')
+        status, _, location = client.request('/login/mfa')
+        self.assertEqual((status, location), (303, '/'))
+        _, body, _ = client.request('/')
+        challenge = re.search(rb'name="login_csrf" value="([a-f0-9]+)"', body)[1].decode()
+        status, body, _ = client.request('/login/mfa', {'code': '123456', 'login_csrf': challenge})
+        self.assertEqual(status, 401)
+        self.assertIn('Verificação expirada'.encode(), body)
+
+    def test_employee_cannot_enroll(self):
+        self.employee.login('field@test.local')
+        self.assertEqual(self.employee.request('/account/mfa/setup')[0], 403)
+        status, _, _ = self.employee.request('/account/mfa/setup', {'csrf': self.employee.csrf, 'code': '123456'})
+        self.assertEqual(status, 403)
+
+    def test_password_change_keeps_mfa(self):
+        secret, _ = self.enroll_admin()
+        fields = {'csrf': self.admin.csrf, 'current_password': 'test-password',
+                  'new_password': 'senha-nova-de-teste', 'confirmation': 'senha-nova-de-teste'}
+        self.assertEqual(self.admin.request('/account/password', fields)[0], 200)
+        with app.database() as db:
+            row = db.execute('SELECT mfa_secret, mfa_enabled FROM users WHERE id=1').fetchone()
+            self.assertEqual(row['mfa_enabled'], 1)
+            self.assertEqual(row['mfa_secret'], secret)
+        client = Client(self.server)
+        self.assertEqual(client.login_status('fin@test.local', 'senha-nova-de-teste'), 303)
+        self.assertEqual(client.request('/login/mfa')[0], 200)
+
+    def test_reset_mfa_cli(self):
+        self.enroll_admin()
+        with (
+            patch.object(sys, 'argv', ['app.py', 'reset-mfa', 'fin@test.local']),
+            patch('builtins.input', return_value='fin@test.local'),
+            redirect_stdout(io.StringIO())
+        ):
+            app.main()
+        with app.database() as db:
+            row = db.execute('SELECT mfa_secret, mfa_enabled, mfa_last_counter FROM users WHERE id=1').fetchone()
+            self.assertEqual(tuple(row), (None, 0, None))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM recovery_codes WHERE user_id=1').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM sessions WHERE user_id=1').fetchone()[0], 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM mfa_challenges WHERE user_id=1').fetchone()[0], 0)
+        client = Client(self.server)
+        self.assertEqual(client.login_status('fin@test.local', 'test-password'), 303)
+        status, _, location = client.request('/')
+        self.assertEqual((status, location), (303, '/account/mfa/setup'))
+
+    def test_reset_mfa_cli_requires_confirmation(self):
+        self.enroll_admin()
+        with (
+            patch.object(sys, 'argv', ['app.py', 'reset-mfa', 'fin@test.local']),
+            patch('builtins.input', return_value='outro@test.local'),
+            redirect_stdout(io.StringIO())
+        ):
+            with self.assertRaises(SystemExit):
+                app.main()
+        with app.database() as db:
+            self.assertEqual(db.execute('SELECT mfa_enabled FROM users WHERE id=1').fetchone()[0], 1)
+        with (
+            patch.object(sys, 'argv', ['app.py', 'reset-mfa', 'nao-existe@test.local']),
+            patch('builtins.input', return_value='nao-existe@test.local'),
+            redirect_stdout(io.StringIO())
+        ):
+            with self.assertRaises(SystemExit):
+                app.main()
 
 
 if __name__ == '__main__':

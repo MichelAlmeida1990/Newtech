@@ -14,6 +14,7 @@ e este projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/
 - WAL (`PRAGMA journal_mode=WAL`) nas conexões com o banco, para reduzir a contenção de escritores.
 - Segunda aprovação para despesas acima de R$ 1.000,00: a primeira aprovação registra o aprovador e a despesa só é efetivada quando um segundo administrador, diferente do primeiro, aprova
 - Trilha de auditoria de leitura/download (`access_log`): visualização e download de comprovantes, abertura de carteira alheia por administrador e exportações de CSV
+- Verificação em duas etapas (MFA) com TOTP (RFC 6238) para administradores: cadastro obrigatório no primeiro login, 8 códigos de recuperação de uso único e comando `reset-mfa` para reemitir o acesso
 
 ### Alterado
 - `requirements.txt` agora inclui `python-dotenv==1.0.1`, como o `pyproject.toml`.

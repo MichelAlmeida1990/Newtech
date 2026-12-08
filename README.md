@@ -61,6 +61,10 @@ Abra [o aplicativo local](http://127.0.0.1:8765).
 
 Use **Buscar ou navegar** ou **Ctrl+K** para abrir os atalhos e pesquisar despesas por descrição ou número. Na lista, **Prévia** abre os dados do lançamento em um painel lateral. Feche com **Esc** ou pelo botão **Fechar prévia** para voltar à mesma lista.
 
+Os atalhos de teclado funcionam fora de campos de texto: **G** seguido de **D** abre a Visão geral, **C** as Carteiras, **E** as Despesas, **R** as pendências de revisão, **F** o Fechamento (financeiro) e **N** a Nova despesa (colaborador). Pressione **?** para ver a lista completa de atalhos.
+
+Ao navegar pelo menu e pela paginação, o app mostra um esqueleto da página enquanto o servidor responde, em vez de uma tela branca. Em **Nova despesa**, o cartão **Resumo ao vivo** atualiza o valor, o saldo após o lançamento e o reservado após o envio enquanto você digita — se o valor passar o saldo, o resumo avisa em vermelho. O comprovante pode ser arrastado para a zona tracejada, com as mesmas regras do envio normal (JPEG, PNG ou PDF até 5 MB); sem JavaScript, o campo de arquivo continua funcionando.
+
 O gráfico da **Visão geral** mostra despesas aprovadas por data da despesa, em sete dias ou quatro semanas. Selecione uma coluna para abrir os lançamentos daquele intervalo.
 
 Ao revisar uma despesa, os filtros e a página da fila são preservados. A confirmação exibe o comprovante JPEG ou PNG verificado junto aos dados. O link da imagem abre o arquivo em tamanho original.

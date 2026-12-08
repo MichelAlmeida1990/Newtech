@@ -112,10 +112,40 @@
 @keyframes workspace-out { to { opacity: 0; transform: translateY(-4px); } }
 @keyframes workspace-in { from { opacity: 0; transform: translateY(6px); } }
 
+.shortcuts-dialog {
+  inset: min(12vh, 8rem) 0 auto;
+  margin: 0 auto;
+  width: min(92vw, 480px);
+  max-height: 80dvh;
+  padding: 1.2rem;
+  border-radius: 18px;
+}
+.shortcuts-dialog[open] { animation: dialog-in 180ms var(--ease-out, cubic-bezier(.2, .75, .25, 1)); }
+.shortcuts-table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.shortcuts-table td { padding: .45rem .2rem; border-bottom: 1px solid var(--line); }
+.shortcuts-table tr:last-child td { border-bottom: 0; }
+.shortcuts-table td:first-child { white-space: nowrap; padding-right: .8rem; }
+.command-footer { margin-top: .7rem; color: var(--muted); font-size: .83rem; }
+.link-button { border: 0; background: transparent; color: var(--accent); font: inherit; font-weight: 700; padding: 0; text-decoration: underline; text-underline-offset: .18em; cursor: pointer; }
+.link-button:hover { color: var(--accent-hover); }
+.skeleton-page { display: grid; gap: .8rem; }
+.skeleton { border-radius: 8px; background: #c9d9eb; animation: skeleton-pulse 1.2s ease-in-out infinite alternate; }
+.skeleton-title { height: 2.4rem; width: min(22rem, 70%); }
+.skeleton-line { height: 1rem; }
+.skeleton-line.short { width: 55%; }
+.skeleton-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .9rem; }
+.skeleton-card { height: 6.5rem; }
+.skeleton-block { height: 12rem; }
+.skeleton-status { color: var(--muted); font-size: .86rem; }
+.content-fade { animation: content-fade-in 150ms ease-out both; }
+@keyframes skeleton-pulse { from { opacity: .55; } to { opacity: 1; } }
+@keyframes content-fade-in { from { opacity: 0; } to { opacity: 1; } }
+
 @media (prefers-reduced-motion: reduce) {
   @view-transition { navigation: none; }
-  .record-drawer, .command-dialog[open],
+  .record-drawer, .command-dialog[open], .shortcuts-dialog[open],
   ::view-transition-old(workspace-content), ::view-transition-new(workspace-content) { transition: none !important; animation: none !important; }
+  .skeleton, .content-fade { animation: none; }
 }
 
 /* Kanban da Revisão (I2) */

@@ -57,6 +57,14 @@
 ### Testes
 - Mega-testes 1 e 16 divididos em testes menores nomeados por cenário; teste 13 usa data/hora fixa (15/11/2026, 12h).
 
+## [Não lançado]
+
+### Adicionado
+- Resumo ao vivo no formulário de Nova despesa: valor, saldo após o lançamento e reservado após o envio atualizados enquanto digita, com aviso quando o valor passa o saldo
+- Upload de comprovante por arrastar-e-soltar na zona tracejada, com as mesmas regras do servidor (JPEG, PNG ou PDF até 5 MB) e prévia da foto
+- Atalhos de teclado: G + D/C/E/R/F/N para navegar e ? para ver a lista completa de atalhos
+- Skeleton loading na navegação entre páginas e na paginação, com aviso quando o servidor demora mais de 3 s
+
 ## [1.0.0] - 2026-11-27
 
 ### Adicionado

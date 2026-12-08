@@ -15,6 +15,9 @@ e este projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/
 - Segunda aprovação para despesas acima de R$ 1.000,00: a primeira aprovação registra o aprovador e a despesa só é efetivada quando um segundo administrador, diferente do primeiro, aprova
 - Trilha de auditoria de leitura/download (`access_log`): visualização e download de comprovantes, abertura de carteira alheia por administrador e exportações de CSV
 - Verificação em duas etapas (MFA) com TOTP (RFC 6238) para administradores: cadastro obrigatório no primeiro login, 8 códigos de recuperação de uso único e comando `reset-mfa` para reemitir o acesso
+- Flag `--host` no `serve` (padrão `127.0.0.1`): `--host 0.0.0.0` libera o acesso na rede local confiável; a allowlist de `Host` aceita somente o endereço configurado.
+- Página `/admin/access-log` (só para o financeiro): consulta somente leitura da trilha de auditoria de acessos sensíveis (comprovantes, carteiras e exportações de CSV).
+- Documentação de backup agendado gratuito (Agendador de Tarefas no Windows / cron no Linux).
 
 ### Alterado
 - `requirements.txt` agora inclui `python-dotenv==1.0.1`, como o `pyproject.toml`.
@@ -29,6 +32,17 @@ e este projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/
 - `src/newtech/config.py`: código morto duplicado (o `app.py` nunca usava o `settings` importado; o `logger.py` passou a resolver a raiz do projeto diretamente).
 - `tests/conftest.py`: fixtures nunca usadas, com schema divergente do real.
 - Linha `NEWTECH_PORT` do `.env.example`: ninguém lia essa variável; a porta vem da opção `--port` do `serve`.
+- Dockerfile: o deploy é local com Python e SQLite, gratuito, sem Docker e sem serviços pagos.
+
+### Corrigido
+- Erro inesperado do SQLite agora devolve uma página de erro 500 em vez de derrubar a conexão.
+- Limite de campos do multipart subiu de 12 para 20 (o formulário já usa 12).
+- O front valida o esquema das URLs vindas do servidor antes de atribuir a `href`/`src` e redireciona para `/login` quando a sessão expira ao buscar a prévia.
+- PDF com `/JS` órfão passa a ser rejeitado na verificação de estrutura.
+- Endpoint `/health` sem autenticação removido (ninguém o consumia).
+
+### Testes
+- Mega-testes 1 e 16 divididos em testes menores nomeados por cenário; teste 13 usa data/hora fixa (15/11/2026, 12h).
 
 ## [1.0.0] - 2026-11-27
 

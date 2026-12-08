@@ -76,7 +76,7 @@ Se você não se lembra da senha atual, use o PowerShell na pasta do projeto:
 .\.venv\Scripts\python.exe -m newtech change-password financeiro@newtech.local
 ```
 
-Digite a nova senha duas vezes. Ela deve ter pelo menos 12 caracteres (senhas muito comuns são recusadas) e fica oculta durante a digitação. O comando encerra as sessões existentes dessa conta.
+Digite a nova senha duas vezes. Ela deve ter pelo menos 12 caracteres (senhas muito comuns são recusadas) e fica oculta durante a digitação. Antes da troca, o comando pede que você digite o e-mail da conta para confirmar — e registra quem executou o comando, a conta e o resultado no log do aplicativo. O comando encerra as sessões existentes dessa conta.
 
 ## Comprovantes
 

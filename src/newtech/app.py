@@ -23,7 +23,6 @@ from pathlib import Path
 import json
 
 from dotenv import load_dotenv
-from newtech.config import settings
 from newtech.logger import log
 
 from newtech.receipts import MIME_EXTENSIONS, PDF_MIME, prepare_receipt, verify_pdf
@@ -105,6 +104,7 @@ def database():
     connection = sqlite3.connect(DB, timeout=10)
     connection.row_factory = sqlite3.Row
     connection.execute('PRAGMA foreign_keys=ON')
+    connection.execute('PRAGMA journal_mode=WAL')
     try:
         with connection:
             yield connection
@@ -1024,6 +1024,8 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
 <dt>Despesa</dt><dd>#{expense_id} · {display_date(row['day'])}</dd>
 <dt>Valor</dt><dd>{money(row['cents'])}</dd><dt>Categoria</dt><dd>{escape(row['category'])}</dd>
 <dt>Descrição</dt><dd>{escape(row['description'])}</dd></dl>{expense_extra_details(row)}'''
+        if decision == 'approve' and row['duplicate']:
+            details += '<p class="notice" role="alert">Comprovante idêntico em outra despesa. Confira antes de aprovar.</p>'
         state = expense_status(row)
         blocked_receipt = decision == 'approve' and not row['checked']
         if state != expected:
@@ -1623,6 +1625,16 @@ def reserve_legacy_port(port=DEFAULT_PORT):
         yield
 
 
+def log_password_change(email, result):
+    import getpass
+
+    try:
+        operator = getpass.getuser()
+    except (KeyError, OSError):
+        operator = 'desconhecido'
+    log.warning('change-password operador=%s conta=%s resultado=%s', operator, email, result)
+
+
 def read_new_password(parser, prompt, cancelled):
     import getpass
 
@@ -1698,11 +1710,21 @@ def main():
             email = args.email.strip().lower()
             user = db.execute('SELECT id FROM users WHERE email=?', (email,)).fetchone()
             if not user:
+                log_password_change(email, 'conta-inexistente')
                 parser.error('Conta não cadastrada.')
+            try:
+                typed = input('Para confirmar a troca, digite o e-mail da conta: ').strip().lower()
+            except (KeyboardInterrupt, EOFError, OSError):
+                log_password_change(email, 'cancelada')
+                parser.exit(1, '\nTroca de senha cancelada.\n')
+            if typed != email:
+                log_password_change(email, 'confirmacao-divergente')
+                parser.error('A confirmação não confere com o e-mail da conta. Troca cancelada.')
             password = read_new_password(parser, 'Nova senha', 'Troca de senha cancelada.')
             new_hash = password_hash(password)
             with db:
                 replace_password(db, user['id'], new_hash)
+            log_password_change(email, 'concluida')
             print('Senha atualizada. Entre novamente com a nova senha.')
             return
     if args.command == 'verify-receipt':

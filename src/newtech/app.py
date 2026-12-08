@@ -438,6 +438,18 @@ def workspace_dialogs(items, is_admin):
         shortcuts.insert(-1, ('/admin/access-log', 'Trilha de auditoria', 'report'))
     options = ''.join(f'<li><a href="{escape(href)}" data-command-link>{format_icon(icon)}{label}<span aria-hidden="true">↗</span></a></li>'
                       for href, label, icon in shortcuts)
+    keys = [('Ctrl+K', 'Abrir a busca e os atalhos'), ('G, depois D', 'Ir para a Visão geral'),
+            ('G, depois C', 'Ir para Carteiras'), ('G, depois E', 'Ir para Despesas'),
+            ('G, depois R', 'Ir para as pendências de revisão')]
+    keys.append(('G, depois F', 'Ir para o Fechamento') if is_admin else ('G, depois N', 'Nova despesa'))
+    keys += [('?', 'Ver todos os atalhos'), ('Esc', 'Fechar a busca, a prévia ou os atalhos'),
+             ('↑ ↓', 'Navegar pelos resultados da busca')]
+    rows = ''.join(f'<tr><td><kbd>{escape(key)}</kbd></td><td>{label}</td></tr>' for key, label in keys)
+    shortcuts_dialog = f'''<dialog class="shortcuts-dialog" aria-labelledby="shortcuts-title" data-shortcuts-dialog>
+<div class="dialog-top"><h2 id="shortcuts-title">Atalhos de teclado</h2>
+<button type="button" class="icon-button" data-dialog-close aria-label="Fechar atalhos">×</button></div>
+<p class="panel-hint">Os atalhos com G funcionam fora de campos de texto: pressione G e, em seguida, a letra.</p>
+<table class="shortcuts-table"><tbody>{rows}</tbody></table></dialog>'''
     return f'''<dialog class="command-dialog" data-command-dialog aria-labelledby="command-title">
 <form action="/expenses" method="get">
 <div class="dialog-top"><h2 id="command-title">Buscar ou ir para…</h2>
@@ -449,7 +461,10 @@ def workspace_dialogs(items, is_admin):
 <li hidden data-command-result><a href="/expenses" data-command-link>{format_icon('search')}<span data-command-text></span><span aria-hidden="true">↗</span></a></li>
 </ul>
 <p class="dialog-hint">Use ↑ ↓ para navegar e Enter para abrir. Ctrl K abre a busca.</p>
+<p class="command-footer">Dica: fora de campos de texto, pressione <kbd>?</kbd> para ver todos os atalhos.
+<button type="button" class="link-button" data-shortcuts-trigger>Ver atalhos</button></p>
 </form></dialog>
+{shortcuts_dialog}
 <dialog class="record-drawer" data-expense-drawer aria-labelledby="drawer-title">
 <div class="drawer-head"><div><span class="heading-label" data-drawer-caption>Despesa</span>
 <h2 id="drawer-title" data-drawer-title>Prévia da despesa</h2></div>
@@ -674,7 +689,7 @@ class App(BaseHTTPRequestHandler):
 <a class="account-menu-item" href="/account/password">Alterar senha</a>{logout}</div></details>
 </div></header>
 <nav class="bottom-nav" aria-label="Navegação principal">{links}</nav>
-<div class="workspace-main"><main class="app-main" id="conteudo" tabindex="-1"><div class="page-heading">
+<div class="workspace-main"><template data-skeleton-template><div class="skeleton-page" aria-hidden="true"><div class="skeleton skeleton-title"></div><div class="skeleton skeleton-line"></div><div class="skeleton skeleton-line short"></div><div class="skeleton-grid"><div class="skeleton skeleton-card"></div><div class="skeleton skeleton-card"></div><div class="skeleton skeleton-card"></div></div><div class="skeleton skeleton-block"></div></div><p class="skeleton-status" role="status">Carregando…</p></template><main class="app-main" id="conteudo" tabindex="-1"><div class="page-heading">
 <div class="page-heading-title"><h1>{escape(title)}</h1></div>
 <time datetime="{today.isoformat()}">{today.strftime('%d/%m/%Y')}</time>
 </div>{content}</main></div>{workspace_dialogs(items, user['admin'])}'''
@@ -1003,7 +1018,8 @@ class App(BaseHTTPRequestHandler):
     def new_expense_page(self, db, user, fields=None, error=None, status=200, *, original=None):
         confirmed, available = balances(db, user['id'])
         fields = fields if fields is not None else {'day': dt.datetime.now(SAO_PAULO).date().isoformat()}
-        summary = f'<aside class="card summary-dark"><h2>Minha carteira</h2>{wallet_metrics(confirmed, available)}<p class="summary-dark-note">Valores atuais da sua carteira.</p></aside>'
+        reserved = confirmed - available
+        summary = f'<aside class="card summary-dark"><h2>Minha carteira</h2>{wallet_metrics(confirmed, available)}<p class="summary-dark-note">Valores atuais da sua carteira.</p><section class="live-summary" data-live-summary data-available-cents="{available}" data-reserved-cents="{reserved}"><h3>Resumo ao vivo</h3><dl><div><dt>Valor da despesa</dt><dd data-summary-amount>—</dd></div><div><dt>Saldo após o lançamento</dt><dd data-summary-after>{money(available)}</dd></div><div><dt>Reservado após o envio</dt><dd data-summary-reserved>{money(reserved)}</dd></div></dl><p data-summary-note>Vai para a fila de Revisão assim que enviar.</p></section></aside>'
         explanation = ''
         if original:
             label = 'Motivo do estorno' if original['adjustment_id'] else 'Motivo da reprovação'
@@ -1168,7 +1184,8 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
 <legend>Destino da compra</legend><label>Obra ou centro de custo
 <input name="site" value="{escape(values.get('site'))}" maxlength="120" data-required{site_attr}></label>{site_message}
 </fieldset>
-<fieldset class="receipt-upload"><legend>Comprovante</legend><p>JPEG, PNG ou PDF até 5 MB.</p>
+<fieldset class="receipt-upload" data-drop-zone><legend>Comprovante</legend><p>JPEG, PNG ou PDF até 5 MB.</p>
+<p class="drop-hint" data-drop-hint>Arraste o comprovante aqui ou clique em Escolher arquivo.</p>
 <label>Escolher arquivo<input type="file" name="attachment" accept="image/jpeg,image/png,application/pdf"{file_attr}></label>
 <label class="camera-input">Tirar foto<input type="file" name="camera_attachment" accept="image/jpeg,image/png" capture="environment"></label>
 {file_message}<p class="file-feedback" role="status" data-file-feedback></p>

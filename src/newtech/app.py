@@ -17,6 +17,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 from pathlib import Path
@@ -232,6 +233,12 @@ def escape(value):
     return html.escape(str(value if value is not None else ''), quote=True)
 
 
+def search_text(*values):
+    """Texto normalizado (sem acento, minúsculas) para a busca instantânea (I1)."""
+    joined = ' '.join(str(value) for value in values if value is not None)
+    return unicodedata.normalize('NFD', joined).encode('ascii', 'ignore').decode().lower()
+
+
 def display_date(value):
     try:
         return dt.date.fromisoformat(value).strftime('%d/%m/%Y')
@@ -292,7 +299,8 @@ def expense_rows(db, user, filters=None, *, item=None, limit=PAGE_SIZE + 1, offs
                (SELECT a.approved_at FROM expense_approvals a WHERE a.expense_id=e.id ORDER BY a.approved_at LIMIT 1) AS first_approved_at,
                metadata.plate,metadata.odometer,metadata.site,
                c.expense_id IS NOT NULL AS checked,
-               EXISTS(SELECT 1 FROM expenses other WHERE other.digest=e.digest AND other.id<>e.id) AS duplicate
+               EXISTS(SELECT 1 FROM expenses other WHERE other.digest=e.digest AND other.id<>e.id) AS duplicate,
+               (SELECT MIN(o.id) FROM expenses o WHERE o.digest=e.digest AND o.id<>e.id) AS duplicate_id
         FROM expenses e
         JOIN users u ON u.id=e.user_id
         LEFT JOIN receipt_checks c ON c.expense_id=e.id
@@ -404,29 +412,33 @@ def workspace_dialogs(items, is_admin):
         shortcuts.insert(-1, ('/admin/access-log', 'Trilha de auditoria', 'report'))
     options = ''.join(f'<li><a href="{escape(href)}" data-command-link>{format_icon(icon)}{label}<span aria-hidden="true">↗</span></a></li>'
                       for href, label, icon in shortcuts)
-    return f'''<dialog class="command-dialog" aria-labelledby="command-title" data-command-dialog>
-<div class="dialog-top"><h2 id="command-title">Busca e atalhos</h2>
-<button type="button" class="icon-button" data-dialog-close aria-label="Fechar busca">×</button></div>
-<form action="/expenses" method="get" class="command-form">
-<label for="command-search">Comando, descrição ou número da despesa</label>
-<input id="command-search" name="q" type="search" maxlength="100" autocomplete="off" placeholder="Buscar no NewTech" autofocus>
-</form><ul class="command-list">{options}
+    return f'''<dialog class="command-dialog" data-command-dialog aria-labelledby="command-title">
+<form action="/expenses" method="get">
+<div class="dialog-top"><h2 id="command-title">Buscar ou ir para…</h2>
+<button class="icon-button" type="button" data-dialog-close aria-label="Fechar busca">×</button></div>
+<div class="command-form"><label>Buscar
+<input type="search" name="q" autocomplete="off" placeholder="Despesas, carteiras ou páginas…" maxlength="100"></label>
+<button class="button" type="submit">Buscar</button></div>
+<ul class="command-list">{options}
 <li hidden data-command-result><a href="/expenses" data-command-link>{format_icon('search')}<span data-command-text></span><span aria-hidden="true">↗</span></a></li>
-</ul></dialog>
-<dialog class="record-drawer" aria-labelledby="drawer-title" data-expense-drawer>
-<div class="drawer-head"><div><p class="heading-label" data-drawer-caption>Despesa</p><h2 id="drawer-title" data-drawer-title>Prévia da despesa</h2></div>
-<button type="button" class="icon-button" data-dialog-close aria-label="Fechar prévia" autofocus>×</button></div>
-<div class="drawer-body">
-<p role="status" class="drawer-feedback" data-drawer-feedback></p>
+</ul>
+<p class="dialog-hint">Use ↑ ↓ para navegar e Enter para abrir. Ctrl K abre a busca.</p>
+</form></dialog>
+<dialog class="record-drawer" data-expense-drawer aria-labelledby="drawer-title">
+<div class="drawer-head"><div><span class="heading-label" data-drawer-caption>Despesa</span>
+<h2 id="drawer-title" data-drawer-title>Prévia da despesa</h2></div>
+<button class="icon-button" type="button" data-dialog-close aria-label="Fechar prévia">×</button></div>
+<div class="drawer-body"><p class="drawer-feedback" data-drawer-feedback></p>
 <div data-drawer-content hidden>
-<div class="drawer-amount" data-drawer-amount></div>
+<p class="drawer-amount" data-drawer-amount></p>
 <dl class="drawer-facts" data-drawer-facts></dl>
-<section class="drawer-receipt" data-drawer-receipt hidden>
-<h3>Comprovante</h3><img alt="Comprovante verificado" data-drawer-image hidden>
-<a data-drawer-download hidden>Baixar comprovante</a></section>
-</div>
-</div><footer class="drawer-footer"><a class="button secondary" data-drawer-open href="/expenses">Abrir despesa</a>
-<a class="button" data-drawer-review hidden>Revisar aprovação</a></footer></dialog>'''
+<figure class="drawer-receipt" data-drawer-receipt hidden><img data-drawer-image alt="Comprovante da despesa"><figcaption>Comprovante da despesa</figcaption></figure>
+</div></div>
+<div class="drawer-footer">
+<a class="button secondary" data-drawer-open href="/expenses">Abrir despesa</a>
+<a class="button secondary" data-drawer-download href="#" download>Baixar comprovante</a>
+<a class="button" data-drawer-review href="/expenses" hidden>Revisar</a>
+</div></dialog>'''
 
 
 def expense_extra_details(row):
@@ -501,7 +513,7 @@ def operation_notice(result):
         'rejected': 'Despesa reprovada e saldo liberado.',
         'reversed': 'Estorno registrado no extrato.',
     }
-    return (f'<p class="success" role="status" id="operacao-registrada" tabindex="-1">{messages[result]}</p>'
+    return (f'<p class="success" role="status" id="operacao-registrada" tabindex="-1" data-toast="success">{messages[result]}</p>'
             if result in messages else '')
 
 
@@ -511,11 +523,23 @@ BRAND = f'''<a class="brand" href="/" aria-label="NewTech, início">
 
 
 def wallet_metrics(confirmed, available):
-    return f'''<div class="wallet-metrics">
-<div class="metric metric-primary"><span>Saldo disponível</span><strong>{money(available)}</strong></div>
-<div class="metric"><span>Saldo confirmado</span><strong>{money(confirmed)}</strong></div>
-<div class="metric"><span>Saldo reservado</span><strong>{money(confirmed - available)}</strong></div>
+    return f'''<div class="kpi-grid kpi-grid-3">
+<div class="kpi-card kpi-money"><span class="kpi-label">Saldo disponível</span>
+<strong class="kpi-value" data-count-up data-value="{available}" data-format="money">{money(available)}</strong></div>
+<div class="kpi-card"><span class="kpi-label">Saldo confirmado</span>
+<strong class="kpi-value" data-count-up data-value="{confirmed}" data-format="money">{money(confirmed)}</strong></div>
+<div class="kpi-card"><span class="kpi-label">Saldo reservado</span>
+<strong class="kpi-value" data-count-up data-value="{confirmed - available}" data-format="money">{money(confirmed - available)}</strong></div>
 </div>'''
+
+def duplicate_notice(row, user):
+    if not user['admin'] or not row['duplicate']:
+        return ''
+    other = (f" — o mesmo arquivo já foi usado na despesa #{row['duplicate_id']}."
+             if row['duplicate_id'] else '.')
+    return (f'<p class="notice">Comprovante idêntico em outra despesa{other} '
+            'Confira antes de aprovar.</p>')
+
 
 class App(BaseHTTPRequestHandler):
     timeout = 15
@@ -530,7 +554,7 @@ class App(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'same-origin')
-        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self'; img-src 'self' blob:; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self'; font-src 'self' data:; img-src 'self' blob:; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         for name, value in extra:
             self.send_header(name, value)
         self.end_headers()
@@ -538,40 +562,47 @@ class App(BaseHTTPRequestHandler):
 
     def page(self, title, content, user=None, status=200, extra=()):
         if user:
-            logout = self.form('/logout', user, '<button class="sidebar-link" type="submit">Sair</button>')
+            logout = self.form('/logout', user, '<button class="account-menu-item" type="submit">Sair</button>')
             role = 'Financeiro' if user['admin'] else 'Colaborador'
             workspace = 'Carteiras' if user['admin'] else 'Carteira'
             items = [('/', 'Visão geral', 'home'), ('/wallets', workspace, 'wallet'),
                      ('/expenses', 'Despesas', 'expense')]
+            if user['admin']:
+                items.append(('/review', 'Revisão', 'review'))
             items.append(('/closing', 'Fechamento', 'report') if user['admin']
                          else ('/expenses/new', 'Nova despesa', 'add'))
             path = urlsplit(self.path).path
             active = path
             if re.match(r'/(wallets/|credit|reversal)', path):
                 active = '/wallets'
+            elif path == '/review':
+                active = '/review'
             elif path.startswith('/review/') or (path.startswith('/expenses/') and path != '/expenses/new'):
                 active = '/expenses'
             elif path == '/expense':
                 active = '/expenses/new'
-            navigation = '<nav class="main-nav" aria-label="Navegação principal">'
+            links = ''
             for href, label, icon in items:
                 current = ' aria-current="page"' if href == active else ''
-                navigation += f'<a href="{href}"{current}>{format_icon(icon)}{label}</a>'
-            navigation += '</nav>'
+                links += f'<a href="{href}"{current}>{format_icon(icon)}<span>{label}</span></a>'
+            navigation = f'<nav class="top-nav" aria-label="Navegação principal">{links}</nav>'
             initials = ''.join(part[0] for part in user['name'].split()[:2]).upper() or 'NT'
             today = dt.datetime.now(SAO_PAULO).date()
-            workspace_navigation = f'''<div class="workspace-bar"><span class="workspace-context">{role}</span>
-<button class="command-trigger" type="button" data-command-trigger hidden aria-haspopup="dialog">
-{format_icon('search')}<span>Buscar ou navegar</span><kbd>Ctrl K</kbd></button></div>'''
             layout = f'''<a class="skip-link" href="#conteudo">Pular para o conteúdo</a>
-<div class="app-shell"><header class="sidebar">{BRAND}{navigation}
-<div class="sidebar-footer"><div class="account"><span class="avatar" aria-hidden="true">{escape(initials)}</span>
-<div><strong>{escape(user['name'])}</strong><small>{role}</small></div></div>
-<div class="account-actions"><a class="sidebar-link" href="/account/password">Alterar senha</a>{logout}</div></div>
-</header><div class="workspace-main">{workspace_navigation}<main class="app-main" id="conteudo" tabindex="-1"><div class="page-heading">
+<header class="topbar">{BRAND}{navigation}
+<div class="top-actions">
+<button class="command-trigger" type="button" data-command-trigger hidden aria-haspopup="dialog">
+{format_icon('search')}<span>Buscar ou navegar</span><kbd>Ctrl K</kbd></button>
+<details class="account-menu"><summary><span class="avatar" aria-hidden="true">{escape(initials)}</span>
+<span class="account-name">{escape(user['name'])}</span></summary>
+<div class="account-menu-body"><p><strong>{escape(user['name'])}</strong><span>{role}</span></p>
+<a class="account-menu-item" href="/account/password">Alterar senha</a>{logout}</div></details>
+</div></header>
+<nav class="bottom-nav" aria-label="Navegação principal">{links}</nav>
+<div class="workspace-main"><main class="app-main" id="conteudo" tabindex="-1"><div class="page-heading">
 <div class="page-heading-title"><h1>{escape(title)}</h1></div>
 <time datetime="{today.isoformat()}">{today.strftime('%d/%m/%Y')}</time>
-</div>{content}</main></div></div>{workspace_dialogs(items, user['admin'])}'''
+</div>{content}</main></div>{workspace_dialogs(items, user['admin'])}'''
         else:
             login = title == 'Despesas e adiantamentos' and status == 200
             heading = 'Despesas e<br>adiantamentos' if login else escape(title)
@@ -581,9 +612,10 @@ class App(BaseHTTPRequestHandler):
 <div class="auth-inner"><p class="auth-kicker">Portal financeiro</p>
 <h1>{heading}</h1>{intro}<div class="{'login-form' if login else 'message'}">{content}</div></div>
 <footer class="auth-footer">Acesso para colaboradores e equipe financeira</footer>
-</div><div class="auth-art"><figure>
-<img src="{BRAND_IMAGE}" width="640" height="640" alt="Logo NewTech com escudo azul, torre e ondas em cobre">
-</figure></div></main>'''
+</div><div class="auth-art" aria-hidden="true"><span class="tangram tangram-a"></span>
+<span class="tangram tangram-b"></span><span class="tangram tangram-c"></span>
+<figure><img src="{BRAND_IMAGE}" width="640" height="640" alt=""></figure>
+<p class="auth-art-caption">Gestão de despesas e adiantamentos</p></div></main>'''
         body = f'''<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{escape(title)} · NewTech</title>
 <link rel="icon" href="{BRAND_IMAGE}" type="image/jpeg"><link rel="stylesheet" href="/style.css">
@@ -657,9 +689,11 @@ class App(BaseHTTPRequestHandler):
                 return self.access_log_page(db, user, location.query)
             review = re.fullmatch(r'/review/([0-9]{1,18})/(approve|reject|reverse)', path)
             reversal = re.fullmatch(r'/reversal/([0-9]{1,18})', path)
-            if review or reversal or path in ('/closing', '/closing.csv'):
+            if review or reversal or path in ('/closing', '/closing.csv', '/review'):
                 if not user or not user['admin']:
                     return self.page('Acesso recusado', '<a href="/">Voltar</a>', user, 403)
+                if path == '/review':
+                    return self.review_queue(db, user, location.query)
                 if review:
                     return self.review_page(db, user, int(review[1]), review[2],
                                             return_to=expense_return_from_query(location.query, user))
@@ -688,7 +722,7 @@ class App(BaseHTTPRequestHandler):
             if path != '/':
                 return self.page('Página indisponível', '<a href="/">Voltar</a>', user, 404)
             if user:
-                return self.dashboard(db, user, days=28 if location.query == 'period=28' else 7)
+                return self.dashboard(db, user, days=7 if location.query == 'period=7' else 28)
             challenge = secrets.token_hex(32)
             fields = f'''<input type="hidden" name="login_csrf" value="{challenge}">
 <label>E-mail<input type="email" name="email" autocomplete="username" placeholder="nome@empresa.com" required></label>
@@ -705,7 +739,7 @@ class App(BaseHTTPRequestHandler):
                             (user['token'], match[1])).fetchone()
         return operation_notice(notice['result']) if notice else ''
 
-    def dashboard(self, db, user, *, days=7):
+    def dashboard(self, db, user, *, days=28):
         today = dt.datetime.now(SAO_PAULO).date()
         start = today.replace(day=1).isoformat()
         scope = (user['admin'], user['id'])
@@ -717,6 +751,13 @@ class App(BaseHTTPRequestHandler):
             LEFT JOIN expense_reversals er ON er.expense_id=e.id
             WHERE ?=1 OR e.user_id=?
         """, (start, today.isoformat(), *scope)).fetchone()
+        flow = db.execute("""
+            SELECT CASE WHEN er.expense_id IS NOT NULL THEN 'Estornada' ELSE e.status END AS state,
+                   COUNT(*) AS total
+            FROM expenses e LEFT JOIN expense_reversals er ON er.expense_id=e.id
+            WHERE e.day BETWEEN ? AND ? AND (?=1 OR e.user_id=?)
+            GROUP BY state
+        """, (start, today.isoformat(), *scope)).fetchall()
         groups = db.execute("""
             SELECT category,SUM(cents) AS total
             FROM expenses e WHERE status='Aprovada' AND day BETWEEN ? AND ? AND (?=1 OR user_id=?)
@@ -728,29 +769,55 @@ class App(BaseHTTPRequestHandler):
                 SELECT (SELECT COALESCE(SUM(cents),0) FROM ledger),
                        (SELECT COALESCE(SUM(cents),0) FROM expenses WHERE status='Pendente')
             """).fetchone()
-            headline = 'Gestão financeira'
-            caption = 'Saldo disponível da equipe'
-            primary_link = '<a class="button accent" href="/expenses?status=Pendente">Abrir fila de revisão <span aria-hidden="true">→</span></a>'
-            secondary_label = 'Carteiras da equipe'
-            available = confirmed - reserved
+            queue_link = '/review'
+            queue_label = 'Abrir fila de revisão'
+            balance_sub = 'Carteiras da equipe'
         else:
             confirmed, available = balances(db, user['id'])
-            headline = 'Minha visão geral'
-            caption = 'Saldo disponível'
-            primary_link = '<a class="button accent" href="/expenses/new">Nova despesa <span aria-hidden="true">→</span></a>'
-            secondary_label = 'Minha carteira'
-        hero = f'''<section class="balance-hero"><div class="hero-content">
-<p>{caption}</p><strong>{money(available)}</strong>
-<div class="hero-actions">{primary_link}<a class="hero-link" href="/wallets">{secondary_label}</a></div>
-<dl class="hero-balance-detail"><div><dt>Confirmado</dt><dd>{money(confirmed)}</dd></div>
-<div><dt>Reservado</dt><dd>{money(confirmed-available)}</dd></div></dl></div>
-<img class="hero-art" src="{BRAND_IMAGE}" alt="" width="640" height="640"></section>'''
-        stats = f'''<div class="summary-grid">
-<a class="summary-card" href="/expenses?status=Pendente"><span class="summary-label">Pendências de revisão</span><strong>{summary['pending']}</strong><span class="summary-link">Ver pendências <span aria-hidden="true">↗</span></span></a>
-<a class="summary-card" href="/expenses?status=Pendente&amp;receipt=waiting"><span class="summary-label">Comprovantes em verificação</span><strong>{summary['waiting']}</strong><span class="summary-link">Ver comprovantes <span aria-hidden="true">↗</span></span></a>
-<a class="summary-card" href="/expenses?status=Aprovada&amp;start={start}&amp;end={today}"><span class="summary-label">Despesas aprovadas no mês</span><strong>{money(summary['approved'])}</strong><span class="summary-link">Ver lançamentos <span aria-hidden="true">↗</span></span></a>
+            queue_link = '/expenses?status=Pendente'
+            queue_label = 'Ver pendências'
+            balance_sub = 'Minha carteira'
+        available = confirmed - reserved if user['admin'] else available
+        first = user['name'].split()[0]
+        kpis = f'''<div class="kpi-grid">
+<a class="kpi-card kpi-money" href="/wallets"><span class="kpi-label">Saldo disponível</span>
+<strong class="kpi-value" data-count-up data-value="{available}" data-format="money">{money(available)}</strong>
+<span class="kpi-sub">{balance_sub}</span></a>
+<a class="kpi-card" href="{queue_link}"><span class="kpi-label">Pendências de revisão</span>
+<strong class="kpi-value" data-count-up data-value="{summary['pending']}" data-format="number">{summary['pending']}</strong>
+<span class="kpi-sub">Aguardando decisão</span></a>
+<a class="kpi-card" href="/expenses?status=Pendente&amp;receipt=waiting"><span class="kpi-label">Comprovantes em verificação</span>
+<strong class="kpi-value" data-count-up data-value="{summary['waiting']}" data-format="number">{summary['waiting']}</strong>
+<span class="kpi-sub">Verificação manual</span></a>
+<a class="kpi-card" href="/expenses?status=Aprovada&amp;start={start}&amp;end={today}"><span class="kpi-label">Despesas aprovadas no mês</span>
+<strong class="kpi-value" data-count-up data-value="{summary['approved']}" data-format="money">{money(summary['approved'])}</strong>
+<span class="kpi-sub">Por data da despesa</span></a>
 </div>'''
-        recent = self.expense_table(expense_rows(db, user, limit=6, pending_first=False), user)
+        flow_total = sum(row['total'] for row in flow)
+        flow_states = (('Aprovada', 'flow-approved', 'Aprovadas'), ('Pendente', 'flow-pending', 'Pendentes'),
+                       ('Reprovada', 'flow-rejected', 'Reprovadas'), ('Estornada', 'flow-reversed', 'Estornadas'))
+        flow_by_state = {row['state']: row['total'] for row in flow}
+        if flow_total:
+            segments = ''.join(
+                f'<span class="flow-segment {css}" style="width:{100*flow_by_state[state]/flow_total:.1f}%"></span>'
+                for state, css, _label in flow_states if flow_by_state.get(state))
+            legend = ''.join(
+                f'<li><span class="flow-dot {css}"></span>{label} <strong>{flow_by_state[state]}</strong></li>'
+                for state, css, label in flow_states if flow_by_state.get(state))
+            flow_card = f'''<section class="card flow-card"><div class="panel-head"><h2>Fluxo do mês</h2></div>
+<div class="flow-bar" role="img" aria-label="Fluxo de despesas do mês: {", ".join(f"{label} {flow_by_state[state]}" for state, _css, label in flow_states if flow_by_state.get(state))}">{segments}</div>
+<ul class="flow-legend">{legend}</ul></section>'''
+        else:
+            flow_card = ('<section class="card flow-card"><div class="panel-head"><h2>Fluxo do mês</h2></div>'
+                         '<p class="empty">Nenhuma despesa neste mês.</p></section>')
+        if user['admin']:
+            queue = self.expense_table(expense_rows(db, user, {'status': 'Pendente'}, limit=5, pending_first=False), user)
+            queue_panel = f'''<section class="card activity"><div class="panel-head"><h2>Fila de revisão</h2>
+<a href="/review">{queue_label} <span aria-hidden="true">→</span></a></div>{queue}</section>'''
+        else:
+            recent = self.expense_table(expense_rows(db, user, limit=6, pending_first=False), user)
+            queue_panel = f'''<section class="card activity"><div class="panel-head"><h2>Despesas recentes</h2>
+<a href="/expenses">Ver todas</a></div>{recent}</section>'''
         chart = '<p class="empty">Nenhuma despesa aprovada no mês.</p>'
         if groups:
             maximum = groups[0]['total']
@@ -759,11 +826,11 @@ class App(BaseHTTPRequestHandler):
                            for row in groups)
             chart = f'<ul class="spend-bars">{bars}</ul>'
         trends = self.spend_chart(db, user, today, days)
-        content = f'''<div class="overview-lead">{hero}{trends}</div>{stats}<div class="overview-grid overview-layout">
-<section class="card activity"><div class="panel-head"><h2>Despesas recentes</h2><a href="/expenses">Ver todas</a></div>{recent}</section>
+        content = f'''{kpis}<div class="overview-lead">{flow_card}{trends}</div><div class="overview-grid overview-layout">
+{queue_panel}
 <section class="card insight"><div class="panel-head"><h2>Gastos por categoria</h2></div>
 <p class="panel-hint">Aprovadas neste mês pela data da despesa</p>{chart}</section></div>'''
-        return self.page(headline, content, user)
+        return self.page(f'Bom ter você aqui, {first}', content, user)
 
     @staticmethod
     def spend_chart(db, user, today, days):
@@ -771,7 +838,7 @@ class App(BaseHTTPRequestHandler):
         maximum = max(1, *(total for _, _, total in series))
         total = sum(value for _, _, value in series)
         ranges = []
-        for period, label, href in ((7, '7 dias', '/'), (28, '4 semanas', '/?period=28')):
+        for period, label, href in ((7, '7 dias', '/?period=7'), (28, '4 semanas', '/')):
             current = ' aria-current="page"' if period == days else ''
             ranges.append(f'<a href="{href}"{current}>{label}</a>')
         columns = []
@@ -805,20 +872,20 @@ class App(BaseHTTPRequestHandler):
                 FROM users u WHERE u.admin=0 AND instr(lower(u.name),lower(?))>0
                 ORDER BY u.name,u.id LIMIT ? OFFSET ?
             """, (search, PAGE_SIZE+1, (page-1)*PAGE_SIZE)).fetchall()
-            people = ''.join(f'''<tr role="row"><th scope="row" role="rowheader"><a href="/wallets/{row['id']}">{escape(row['name'])}</a></th>
-<td role="cell" class="numeric"><span class="mobile-label" aria-hidden="true">Disponível</span>{money(row['confirmed']-row['reserved'])}</td>
-<td role="cell" class="numeric"><span class="mobile-label" aria-hidden="true">Reservado</span>{money(row['reserved'])}</td>
-<td role="cell" class="numeric"><span class="mobile-label" aria-hidden="true">Confirmado</span>{money(row['confirmed'])}</td>
-<td role="cell"><a class="row-link" href="/wallets/{row['id']}" aria-label="Abrir carteira de {escape(row['name'])}">Abrir carteira <span aria-hidden="true">→</span></a></td></tr>'''
+            people = ''.join(f'''<article class="wallet-card" data-search="{search_text(row['name'])}">
+<h3><a href="/wallets/{row['id']}">{escape(row['name'])}</a></h3>
+<dl class="wallet-card-values"><div><dt>Disponível</dt><dd class="money">{money(row['confirmed']-row['reserved'])}</dd></div>
+<div><dt>Reservado</dt><dd>{money(row['reserved'])}</dd></div>
+<div><dt>Confirmado</dt><dd>{money(row['confirmed'])}</dd></div></dl>
+<a class="row-link" href="/wallets/{row['id']}" aria-label="Abrir carteira de {escape(row['name'])}">Abrir carteira <span aria-hidden="true">→</span></a></article>'''
                              for row in rows[:PAGE_SIZE])
             filters = f'''<form class="search-bar" method="get" action="/wallets">
-<label>Colaborador<input type="search" name="q" value="{escape(search)}" placeholder="Buscar por nome" maxlength="100"></label>
+<label>Colaborador<input type="search" name="q" value="{escape(search)}" placeholder="Buscar por nome" maxlength="100" data-instant-search data-filter-for="wallets"></label>
 <button class="button">Buscar</button>{'<a href="/wallets">Limpar</a>' if search else ''}</form>'''
-            table = f'''<div class="table-scroll" tabindex="0" role="region" aria-label="Carteiras">
-<table class="responsive-table" role="table"><thead role="rowgroup"><tr role="row">
-<th scope="col" role="columnheader">Colaborador</th><th scope="col" role="columnheader">Disponível</th><th scope="col" role="columnheader">Reservado</th>
-<th scope="col" role="columnheader">Confirmado</th><th scope="col" role="columnheader">Carteira</th></tr></thead><tbody role="rowgroup">{people}</tbody></table></div>'''
-            report = table if people else '<p class="empty">Nenhuma carteira encontrada.</p>'
+            report = f'''<div class="wallet-grid" data-filter-list="wallets">{people}</div>
+<p class="filter-count" data-filter-count="wallets" hidden></p>
+<p class="filter-empty" data-filter-empty="wallets" hidden>Nenhuma carteira corresponde à busca.
+<button type="button" data-filter-clear="wallets">Limpar filtros</button></p>''' if people else '<p class="empty">Nenhuma carteira encontrada.</p>'
             return self.page('Carteiras da equipe', notice + f'<section class="card directory">{filters}{report}</section>'
                              + pager('/wallets', {'q': search}, page, len(rows)>PAGE_SIZE), user)
 
@@ -861,7 +928,7 @@ class App(BaseHTTPRequestHandler):
     def new_expense_page(self, db, user, fields=None, error=None, status=200, *, original=None):
         confirmed, available = balances(db, user['id'])
         fields = fields if fields is not None else {'day': dt.datetime.now(SAO_PAULO).date().isoformat()}
-        summary = f'<aside class="card"><h2>Minha carteira</h2>{wallet_metrics(confirmed, available)}</aside>'
+        summary = f'<aside class="card summary-dark"><h2>Minha carteira</h2>{wallet_metrics(confirmed, available)}<p class="summary-dark-note">Valores atuais da sua carteira.</p></aside>'
         explanation = ''
         if original:
             label = 'Motivo do estorno' if original['adjustment_id'] else 'Motivo da reprovação'
@@ -903,7 +970,7 @@ class App(BaseHTTPRequestHandler):
                              ('Reprovada', 'Reprovadas'), ('Estornada', 'Estornadas')):
             destination = '/expenses?' + urlencode({**filters, 'status': state})
             active = ' aria-current="page"' if state == current else ''
-            chips.append(f'<a href="{escape(destination)}"{active}>{label}</a>')
+            chips.append(f'<a href="{escape(destination)}"{active} data-status-filter="{escape(state)}" data-filter-for="expenses">{label}</a>')
         selected = lambda key: escape(filters.get(key))
         categories = options_html([('', 'Todas as categorias'), *((item, item) for item in CATEGORIES)], filters.get('category',''))
         receipts = options_html([('', 'Todos'), ('verified', 'Verificado'), ('waiting', 'Em verificação')],
@@ -917,8 +984,8 @@ class App(BaseHTTPRequestHandler):
         action = (f'<a class="button secondary" href="{export_url}">Baixar CSV</a>' if user['admin'] else
                   '<a class="button" href="/expenses/new">Nova despesa</a>')
         form = f'''<form class="expense-filters" action="/expenses" method="get">
-<input type="hidden" name="status" value="{escape(current)}">
-<label class="search-filter">Buscar despesa<input type="search" name="q" value="{selected('q')}" placeholder="Descrição ou número" maxlength="100"></label>
+<input type="hidden" name="status" value="{escape(current)}" data-status-input>
+<label class="search-filter">Buscar despesa<input type="search" name="q" value="{selected('q')}" placeholder="Descrição ou número" maxlength="100" data-instant-search data-filter-for="expenses"></label>
 <label>Categoria<select name="category">{categories}</select></label>
 {people}<label>Comprovante<select name="receipt">{receipts}</select></label>
 <label>De<input type="date" name="start" value="{selected('start')}"></label>
@@ -926,13 +993,18 @@ class App(BaseHTTPRequestHandler):
 <div class="filter-actions"><button class="button">Filtrar</button><a href="/expenses">Limpar</a></div></form>'''
         notice = self.notice_for_request(db, user, query)
         return_to = expense_list_url(filters, page)
+        hint = ('<p class="filter-hint" data-filter-hint="expenses" hidden>Busca aplicada nesta página — '
+                'pressione Enter para buscar em todas as despesas.</p>' if len(rows) > PAGE_SIZE else '')
         listing = f'''{notice}<section class="card directory">
 <div class="panel-head"><nav class="state-tabs" aria-label="Status das despesas">{"".join(chips)}</nav>{action}</div>
-{form}{self.expense_table(rows[:PAGE_SIZE], user, return_to)}</section>{pager('/expenses', filters, page, len(rows)>PAGE_SIZE)}'''
+{form}{hint}<p class="filter-count" data-filter-count="expenses" hidden></p>
+{self.expense_table(rows[:PAGE_SIZE], user, return_to, filterable=True)}
+<p class="filter-empty" data-filter-empty="expenses" hidden>Nenhuma despesa corresponde à busca.
+<button type="button" data-filter-clear="expenses">Limpar filtros</button></p></section>{pager('/expenses', filters, page, len(rows)>PAGE_SIZE)}'''
         return self.page('Despesas da equipe' if user['admin'] else 'Minhas despesas', listing, user)
 
     @staticmethod
-    def expense_table(rows, user, return_to='/expenses'):
+    def expense_table(rows, user, return_to='/expenses', filterable=False):
         rows = list(rows)
         if not rows:
             return '<p class="empty">Nenhuma despesa encontrada.</p>'
@@ -943,14 +1015,15 @@ class App(BaseHTTPRequestHandler):
             waiting = '<small class="warning-text">Comprovante em verificação</small>' if not row['checked'] else ''
             href = escape(with_expense_return(f'/expenses/{row["id"]}', return_to))
             peek = escape(with_expense_return(f'/expenses/{row["id"]}/preview', return_to))
-            items.append(f'''<tr role="row"><th scope="row" role="rowheader"><a href="{href}">{escape(row['description'])}</a>
+            items.append(f'''<tr role="row" data-status="{expense_status(row)}" data-search="{search_text(row['description'], row['id'], row['name'], row['category'])}"><th scope="row" role="rowheader"><a href="{href}">{escape(row['description'])}</a>
 <div class="entry-tools"><small>#{row['id']} · {escape(row['category'])}</small>
 <button class="peek-button" type="button" data-peek="{peek}" data-peek-full="{href}" hidden aria-haspopup="dialog"
 aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">↗</span></button></div></th>{author}
 <td role="cell"><span class="mobile-label" aria-hidden="true">Data</span>{display_date(row['day'])}</td>
 <td role="cell">{status_badge(approval_display(row))}{waiting}</td>
 <td role="cell" class="numeric"><span class="mobile-label" aria-hidden="true">Valor</span>{money(row['cents'])}</td></tr>''')
-        return f'''<div class="table-scroll" role="region" aria-label="Lançamentos de despesas" tabindex="0">
+        filter_attr = ' data-filter-list="expenses"' if filterable else ''
+        return f'''<div class="table-scroll" role="region" aria-label="Lançamentos de despesas" tabindex="0"{filter_attr}>
 <table class="responsive-table" role="table"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Despesa</th>{people}
 <th scope="col" role="columnheader">Data</th><th scope="col" role="columnheader">Status</th><th class="numeric" scope="col" role="columnheader">Valor</th>
 </tr></thead><tbody role="rowgroup">{"".join(items)}</tbody></table></div>'''
@@ -1054,7 +1127,7 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                 href = escape(with_expense_return(f'/expenses/{row[column]}', return_to))
                 links.append(f'<p><a href="{href}">{label} #{row[column]}</a></p>')
         lineage = f'<div class="expense-lineage">{"".join(links)}</div>' if links else ''
-        duplicate = '<p class="notice">Comprovante idêntico em outra despesa.</p>' if user['admin'] and row['duplicate'] else ''
+        duplicate = duplicate_notice(row, user)
         first_approval = ''
         if row['status'] == 'Pendente' and row['first_approver']:
             day = display_date(operational_date(row['first_approved_at']).isoformat())
@@ -1077,6 +1150,85 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
 <div class="expense-amount">{money(row['cents'])}</div></div>
 <p class="expense-description">{escape(row['description'])}</p>{expense_extra_details(row)}{audit}{reason}{first_approval}{lineage}
 {receipt_link(row, user['admin'])}{duplicate}{action}</article>'''
+
+    def review_card(self, row, user):
+        status = expense_status(row)
+        detail = escape(with_expense_return(f'/expenses/{row["id"]}', '/review'))
+        actions = f'<a class="button secondary" href="{detail}">Ver detalhe</a>'
+        if status == 'Pendente':
+            if row['checked']:
+                approve = escape(with_expense_return(f'/review/{row["id"]}/approve', '/review'))
+                reject = escape(with_expense_return(f'/review/{row["id"]}/reject', '/review'))
+                actions += (f'<a class="button" href="{approve}">Aprovar</a>'
+                            f'<a class="button secondary" href="{reject}">Reprovar</a>')
+            else:
+                actions += '<span class="kanban-note">Comprovante em verificação</span>'
+        duplicate = ('<p class="kanban-warning">Comprovante idêntico em outra despesa.</p>'
+                     if row['duplicate'] else '')
+        return f'''<article class="kanban-card" data-status="{status}" data-search="{search_text(row['description'], row['id'], row['name'], row['category'])}">
+<div class="kanban-card-head">{status_badge(status)}<span>#{row['id']}</span></div>
+<h3>{escape(row['description'])}</h3>
+<p class="kanban-meta">{escape(row['name'])} · {escape(row['category'])} · {display_date(row['day'])}</p>
+<p class="kanban-value">{money(row['cents'])}</p>{duplicate}
+<div class="kanban-actions">{actions}</div></article>'''
+
+    def review_queue(self, db, user, query=''):
+        try:
+            params = parse_qs(query, max_num_fields=12)
+            search = params.get('q', [''])[0][:100].strip()
+        except ValueError:
+            search = ''
+        filters = {'status': 'Pendente'}
+        if search:
+            filters['q'] = search
+        pending = list(expense_rows(db, user, filters, limit=100))
+        received = [row for row in pending if not row['checked']]
+        analyzing = [row for row in pending if row['checked']]
+        decided = []
+        seen = set()
+        for state in ('Aprovada', 'Reprovada', 'Estornada'):
+            for row in expense_rows(db, user, {'status': state}, limit=20):
+                if row['id'] not in seen:
+                    seen.add(row['id'])
+                    decided.append(row)
+        today = dt.datetime.now(SAO_PAULO).date()
+        month_start = today.replace(day=1).isoformat()
+        decided = [row for row in decided
+                   if operational_date(row['reviewed_at'] or row['reversed_at']
+                                       or (row['day'] + ' 00:00:00')).isoformat() >= month_start]
+        decided.sort(key=lambda row: row['reviewed_at'] or row['reversed_at'] or row['day'], reverse=True)
+        decided = decided[:20]
+        if search:
+            needle = search_text(search)
+            decided = [row for row in decided
+                       if needle in search_text(row['description'], row['id'], row['name'], row['category'])]
+        duplicates = sum(1 for row in pending if row['duplicate'])
+        banner = ''
+        if duplicates:
+            banner = ('<p class="notice" role="alert">Comprovante idêntico em outra despesa — '
+                      f'{duplicates} {"despesa" if duplicates == 1 else "despesas"} '
+                      'na fila usam o mesmo arquivo de outra despesa. Confira antes de aprovar.</p>')
+        columns = ''
+        for key, title, rows, empty in (
+                ('received', 'Recebidas', received, 'Nenhuma despesa recebida aguardando verificação.'),
+                ('analyzing', 'Em análise', analyzing, 'Nenhuma despesa com comprovante verificado.'),
+                ('decided', 'Decididas', decided, 'Nenhuma decisão neste mês.')):
+            cards = ''.join(self.review_card(row, user) for row in rows)
+            if not cards:
+                cards = f'<p class="kanban-empty">{empty}</p>'
+            columns += f'''<section class="kanban-column" data-column="{key}">
+<div class="kanban-head"><h2>{title}</h2><span class="kanban-count">{len(rows)}</span></div>
+<div class="kanban-cards">{cards}</div></section>'''
+        search_form = f'''<form class="search-bar" method="get" action="/review">
+<label>Buscar na fila<input type="search" name="q" value="{escape(search)}" placeholder="Descrição, número ou colaborador" maxlength="100" data-instant-search data-filter-for="review"></label>
+<button class="button">Buscar</button>{'<a href="/review">Limpar</a>' if search else ''}</form>'''
+        notice = self.notice_for_request(db, user, query)
+        content = f'''{notice}{banner}{search_form}
+<p class="filter-count" data-filter-count="review" hidden></p>
+<div class="kanban" data-filter-list="review">{columns}</div>
+<p class="filter-empty" data-filter-empty="review" hidden>Nenhuma despesa corresponde à busca.
+<button type="button" data-filter-clear="review">Limpar filtros</button></p>'''
+        return self.page('Revisão', content, user)
 
     def review_page(self, db, user, expense_id, decision, error=None, reason='', *, return_to='/expenses'):
         row = expense_rows(db, user, item=expense_id, limit=1).fetchone()
@@ -1245,6 +1397,15 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
         csv_url = '/closing.csv?' + urlencode({'start': first, 'end': last})
         periods = f'''<section class="card confirmation">{filters}
 <p><a href="{escape(csv_url)}">Baixar CSV do período</a></p></section>'''
+        period_totals = {key: sum(row[key] for row in rows) for key in columns}
+        cascade = f'''<section class="card cascade-card"><div class="panel-head"><h2>Fluxo do período</h2></div>
+<ol class="cascade">
+<li><span>Saldo inicial</span><strong>{money(period_totals['opening'])}</strong></li>
+<li><span>Adiantamentos</span><strong>+ {money(period_totals['credited'])}</strong></li>
+<li><span>Despesas aprovadas</span><strong>− {money(period_totals['approved'])}</strong></li>
+<li><span>Ajustes</span><strong>{money(period_totals['adjustments'])}</strong></li>
+<li class="cascade-total"><span>Saldo final</span><strong>{money(period_totals['closing'])}</strong></li>
+</ol></section>'''
         headers = ''.join(f'<th scope="col">{label}</th>' for label in column_names)
         body = ''.join(f'<tr><th scope="row">{escape(row["name"])} <small>#{row["id"]}</small></th>' +
                        ''.join(f'<td>{money(row[key])}</td>' for key in columns) + '</tr>' for row in rows)
@@ -1254,7 +1415,7 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
 <thead><tr><th scope="col">Colaborador</th>{headers}</tr></thead><tbody>{body}</tbody>
 <tfoot><tr><th scope="row">Total</th>{totals}</tr></tfoot></table></div>'''
         note = '<p class="closing-note">O relatório usa a data de movimentação no extrato em São Paulo. Despesas pendentes aparecem na carteira.</p>'
-        return self.page('Fechamento por período', periods + note + table, user)
+        return self.page('Fechamento por período', periods + cascade + note + table, user)
 
     def read_form(self):
         from email import policy

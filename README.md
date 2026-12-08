@@ -53,7 +53,8 @@ Abra [o aplicativo local](http://127.0.0.1:8765).
 
 ## Navegar no painel
 
-- **Visão geral** mostra saldo disponível, pendências, comprovantes em verificação e gastos aprovados do mês.
+- **Visão geral** mostra saldo disponível, pendências, comprovantes em verificação e gastos aprovados do mês, com fluxo do mês e gráfico de gastos (4 semanas, ou 7 dias em `/?period=7`).
+- **Revisão** abre a fila em kanban (Recebidas, Em análise, Decididas) no perfil financeiro, com busca instantânea e aviso de comprovante duplicado.
 - **Carteiras** abre a lista pesquisável da equipe, com extrato e adiantamento na página de cada colaborador. **Carteira**, no perfil de colaborador, mostra apenas o próprio extrato.
 - **Despesas** permite filtrar por status, categoria, data e comprovante, além de buscar pela descrição ou pelo número da despesa. O financeiro pode filtrar por colaborador e baixar o CSV da seleção.
 - **Nova despesa** abre o lançamento no perfil de colaborador. **Fechamento** abre a conciliação por período no perfil financeiro.

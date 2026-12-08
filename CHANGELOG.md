@@ -1,10 +1,3 @@
-# Changelog
-
-Todos os cambios notáveis deste projeto serão documentados neste arquivo.
-
-O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.0/),
-e este projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/).
-
 ## [Não lançado]
 
 ### Adicionado
@@ -18,6 +11,24 @@ e este projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/
 - Flag `--host` no `serve` (padrão `127.0.0.1`): `--host 0.0.0.0` libera o acesso na rede local confiável; a allowlist de `Host` aceita somente o endereço configurado.
 - Página `/admin/access-log` (só para o financeiro): consulta somente leitura da trilha de auditoria de acessos sensíveis (comprovantes, carteiras e exportações de CSV).
 - Documentação de backup agendado gratuito (Agendador de Tarefas no Windows / cron no Linux).
+
+- Layout v2 — "Um RD Station mais sofisticado" (Fase A): topbar escura com menu
+  superior, tokens Tangram (azul #1D63FF, DM Sans, âmbar #F2BF4E como cor do
+  dinheiro), big numbers e navegação inferior no mobile
+- Fonte DM Sans vendorizada em `assets/style.css` como data URI (OFL, fonte
+  variável — um arquivo por subconjunto cobre todos os pesos; o app continua
+  funcionando offline, sem CDN). Os woff2 vão embutidos no CSS porque o
+  conector GitHub não transporta arquivos binários no push.
+- Página de Revisão em kanban (Recebidas, Em análise, Decididas) para o
+  perfil financeiro, com aviso de comprovante duplicado na fila
+- Busca e filtro instantâneo nas listas de Despesas e Revisão, sem recarregar
+  a página (com fallback para o filtro do servidor sem JavaScript)
+- KPIs animados na carga do dashboard (contagem progressiva, com valor
+  estático sem JavaScript e respeito a `prefers-reduced-motion`)
+- Toasts de confirmação e erro no lugar das mensagens estáticas de operação
+- Cascata do fluxo no Fechamento (Saldo inicial → Adiantamentos → Despesas
+  aprovadas → Ajustes → Saldo final)
+- Gráfico de gastos com padrão de 4 semanas e opção de 7 dias (`/?period=7`)
 
 ### Alterado
 - `requirements.txt` agora inclui `python-dotenv==1.0.1`, como o `pyproject.toml`.

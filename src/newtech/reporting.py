@@ -4,8 +4,21 @@ from zoneinfo import ZoneInfo
 SAO_PAULO = ZoneInfo('America/Sao_Paulo')
 
 
+def _parse_utc_timestamp(value, label):
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'{label} inválido: use o formato AAAA-MM-DD HH:MM:SS.') from exc
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(dt.UTC).replace(tzinfo=None)
+    return parsed.strftime('%Y-%m-%d %H:%M:%S')
+
+
 def operational_date(timestamp):
-    value = dt.datetime.fromisoformat(timestamp)
+    try:
+        value = dt.datetime.fromisoformat(timestamp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('Data de movimentação inválida: use o formato AAAA-MM-DD HH:MM:SS.') from exc
     if value.tzinfo is None:
         value = value.replace(tzinfo=dt.timezone.utc)
     return value.astimezone(SAO_PAULO).date()
@@ -48,6 +61,10 @@ def closing_period(start, end):
 
 
 def closing_rows(db, start_utc, end_utc):
+    start_utc = _parse_utc_timestamp(start_utc, 'Início do período')
+    end_utc = _parse_utc_timestamp(end_utc, 'Fim do período')
+    if start_utc > end_utc:
+        raise ValueError('O início do período deve ser anterior ou igual ao fim.')
     return db.execute('''
         WITH totals AS (
             SELECT l.user_id,

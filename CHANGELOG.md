@@ -12,10 +12,16 @@ e este projeto adota o [Versionamento Semântico](https://semver.org/lang/pt-BR/
 - Registro em log de cada execução do `change-password` (operador do SO, conta alvo e resultado) e confirmação digitada do e-mail da conta antes da troca.
 - Testes das defesas: sessão expirada, POST com origem estrangeira, bloqueio após tentativas de login, traversal em `/assets/` e `/attachment/`, comprovantes corrompidos e entradas hostis de SQL.
 - WAL (`PRAGMA journal_mode=WAL`) nas conexões com o banco, para reduzir a contenção de escritores.
+- Segunda aprovação para despesas acima de R$ 1.000,00: a primeira aprovação registra o aprovador e a despesa só é efetivada quando um segundo administrador, diferente do primeiro, aprova
+- Trilha de auditoria de leitura/download (`access_log`): visualização e download de comprovantes, abertura de carteira alheia por administrador e exportações de CSV
 
 ### Alterado
 - `requirements.txt` agora inclui `python-dotenv==1.0.1`, como o `pyproject.toml`.
 - `make lint` também verifica a formatação (`ruff format --check`).
+- Senha mínima de 8 para 12 caracteres, com bloqueio de senhas comuns
+- Log em arquivo com rotação (5 MB por arquivo, 5 backups)
+- PDF com espaços em branco ou BOM antes do marcador `%PDF-` agora é aceito
+- `closing_rows` valida e normaliza os limites do período em vez de comparar texto sem validar o formato
 
 ### Removido
 - Migrações Alembic (`src/newtech/migrations/` e `src/newtech/alembic.ini`): órfãs, quebradas e sem uso — o esquema do banco vive inline no `app.py` (SCHEMA + `executescript`). O `alembic.ini` também expunha um caminho pessoal no OneDrive.

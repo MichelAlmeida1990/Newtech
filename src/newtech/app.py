@@ -44,7 +44,9 @@ STATIC_FILES = {
     '/expenses.js': ('expenses.js', 'text/javascript; charset=utf-8'),
     BRAND_IMAGE: ('newtech-identidade.jpeg', 'image/jpeg'),
 }
-MIN_PASSWORD_LENGTH = 8
+MIN_PASSWORD_LENGTH = 12
+MAX_PASSWORD_LENGTH = 128
+APPROVAL_LIMIT_CENTS = 100_000
 DEFAULT_PORT = 8765
 EXPIRED_SESSION_COOKIE = 'newtech=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
 SCHEMA = '''
@@ -80,6 +82,15 @@ CREATE TABLE IF NOT EXISTS expense_reversals(
  reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS credit_reversals(
  original_id INTEGER PRIMARY KEY REFERENCES ledger, adjustment_id INTEGER UNIQUE NOT NULL REFERENCES ledger);
+CREATE TABLE IF NOT EXISTS expense_approvals(
+ expense_id INTEGER NOT NULL REFERENCES expenses,
+ approver INTEGER NOT NULL REFERENCES users, approved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ PRIMARY KEY(expense_id, approver));
+CREATE TABLE IF NOT EXISTS access_log(id INTEGER PRIMARY KEY, actor INTEGER NOT NULL REFERENCES users,
+ action TEXT NOT NULL, target_type TEXT NOT NULL, target_id INTEGER,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TRIGGER IF NOT EXISTS access_log_no_update BEFORE UPDATE ON access_log BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER IF NOT EXISTS access_log_no_delete BEFORE DELETE ON access_log BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE INDEX IF NOT EXISTS expense_digest ON expenses(digest);
 CREATE INDEX IF NOT EXISTS expense_user_status ON expenses(user_id,status);
 CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id);
@@ -111,12 +122,40 @@ def replace_password(db, user_id, new_hash):
     db.execute('DELETE FROM sessions WHERE user_id=?', (user_id,))
 
 
+COMMON_PASSWORDS = frozenset({
+    '123456', '123456789', '12345678', '12345', '1234567', '1234567890', '123123', 'qwerty',
+    'password', '111111', '1234', '000000', '123321', '654321', '666666', '987654321',
+    '1q2w3e4r', 'qwerty123', 'password1', '123qwe', 'letmein', 'welcome', 'monkey', 'dragon',
+    'master', 'sunshine', 'princess', 'football', 'iloveyou', 'admin', 'admin123', 'root',
+    'toor', 'passw0rd', 'abc123', '1qaz2wsx', 'qazwsx', '102030', '010203', '121212',
+    '7777777', '555555', '88888888', '999999', '112233', '123123123', '00000000', 'aaaaaaaa',
+    'qwertyuiop', 'asdfghjkl', 'zxcvbnm', '1q2w3e', 'google', 'facebook',
+    'senha', 'senha123', 'senha1234', 'senha12345', 'senha12345678', 'senhas', 'administrador',
+    'empresa', 'empresa123', 'financeiro', 'financeiro123', 'newtech', 'newtech123', 'brasil',
+    'brasil123', 'mudar123', '123mudar', 'teste', 'teste123', 'acesso123', 'login123',
+    'trocar123', 'novasenha', 'senha2024', 'senha2025', 'admin2024', 'admin2025',
+})
+
+
+def validate_password(password):
+    if not MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH:
+        raise ValueError(f'A senha deve ter entre {MIN_PASSWORD_LENGTH} e {MAX_PASSWORD_LENGTH} caracteres.')
+    if password.lower() in COMMON_PASSWORDS:
+        raise ValueError('Escolha uma senha menos comum.')
+
+
 def balances(db, user_id):
     confirmed, pending = db.execute('''
         SELECT (SELECT COALESCE(SUM(cents),0) FROM ledger WHERE user_id=:user),
                (SELECT COALESCE(SUM(cents),0) FROM expenses WHERE user_id=:user AND status='Pendente')
     ''', {'user': user_id}).fetchone()
     return confirmed, confirmed - pending
+
+
+def log_access(db, user, action, target_type, target_id=None):
+    db.execute('INSERT INTO access_log(actor,action,target_type,target_id) VALUES(?,?,?,?)',
+               (user['id'], action, target_type, target_id))
+    log.info('acesso actor=%s action=%s target=%s:%s', user['id'], action, target_type, target_id)
 
 def money(cents):
     return ('-R$ ' if cents < 0 else 'R$ ') + f'{abs(cents)//100:,}'.replace(',', '.') + f',{abs(cents)%100:02d}'
@@ -189,6 +228,9 @@ def expense_rows(db, user, filters=None, *, item=None, limit=PAGE_SIZE + 1, offs
                er.adjustment_id,er.reason AS reversal_reason,
                reverser.name AS reversed_by,adjustment.created_at AS reversed_at,
                operator.name AS reviewed_by,e.reviewed_at,
+               (SELECT u.name FROM expense_approvals a JOIN users u ON u.id=a.approver WHERE a.expense_id=e.id ORDER BY a.approved_at LIMIT 1) AS first_approver,
+               (SELECT a.approver FROM expense_approvals a WHERE a.expense_id=e.id ORDER BY a.approved_at LIMIT 1) AS first_approver_id,
+               (SELECT a.approved_at FROM expense_approvals a WHERE a.expense_id=e.id ORDER BY a.approved_at LIMIT 1) AS first_approved_at,
                metadata.plate,metadata.odometer,metadata.site,
                c.expense_id IS NOT NULL AS checked,
                EXISTS(SELECT 1 FROM expenses other WHERE other.digest=e.digest AND other.id<>e.id) AS duplicate
@@ -271,6 +313,24 @@ def with_expense_return(path, return_to):
 
 def expense_status(row):
     return 'Estornada' if row['adjustment_id'] else row['status']
+
+
+def approval_display(row):
+    if row['status'] == 'Pendente' and row['first_approver']:
+        return 'Aguardando 2ª aprovação'
+    return expense_status(row)
+
+
+def record_first_approval(db, user, expense):
+    if expense['cents'] <= APPROVAL_LIMIT_CENTS:
+        return False
+    first = db.execute('SELECT approver FROM expense_approvals WHERE expense_id=?', (expense['id'],)).fetchone()
+    if first:
+        if first['approver'] == user['id']:
+            raise Conflict('Você já registrou a primeira aprovação. Um segundo aprovador diferente precisa confirmar.')
+        return False
+    db.execute('INSERT INTO expense_approvals(expense_id,approver) VALUES(?,?)', (expense['id'], user['id']))
+    return True
 
 
 def format_icon(icon):
@@ -365,7 +425,8 @@ def pager(path, filters, page, has_next):
 
 
 def status_badge(state):
-    style = {'Aprovada': 'approved', 'Reprovada': 'rejected', 'Pendente': 'pending', 'Estornada': 'reversed'}[state]
+    style = {'Aprovada': 'approved', 'Reprovada': 'rejected', 'Pendente': 'pending', 'Estornada': 'reversed',
+             'Aguardando 2ª aprovação': 'pending'}[state]
     return f'<span class="status status-{style}">{escape(state)}</span>'
 
 
@@ -376,6 +437,7 @@ def operation_notice(result):
         'resubmitted': 'Correção enviada para uma nova conferência.',
         'expense_reversed': 'Despesa estornada. O valor foi devolvido à carteira.',
         'approved': 'Despesa aprovada e débito registrado.',
+        'first_approved': 'Primeira aprovação registrada. Aguardando segundo aprovador.',
         'rejected': 'Despesa reprovada e saldo liberado.',
         'reversed': 'Estorno registrado no extrato.',
     }
@@ -517,6 +579,7 @@ class App(BaseHTTPRequestHandler):
                         WHERE e.id=? AND (e.user_id=? OR ?=1)
                     ''', (int(match[1]), user['id'], user['admin'])).fetchone()
                     if expense and (not match[2] or expense['mime'] in ('image/jpeg', 'image/png')):
+                        log_access(db, user, 'receipt_view' if match[2] else 'receipt_download', 'expense', int(match[1]))
                         extension = MIME_EXTENSIONS[expense['mime']]
                         disposition = 'inline' if match[2] else 'attachment'
                         return self.serve(200, expense['attachment'], expense['mime'], [('Content-Disposition', f'{disposition}; filename="comprovante.{extension}"')])
@@ -693,6 +756,8 @@ class App(BaseHTTPRequestHandler):
                             (person_id, user['admin'], user['id'])).fetchone()
         if not person:
             return self.page('Carteira indisponível', '<a href="/wallets">Voltar às carteiras</a>', user, 404)
+        if user['admin']:
+            log_access(db, user, 'wallet_view', 'wallet', person_id)
         confirmed, available = balances(db, person_id)
         credit = ''
         if user['admin']:
@@ -745,6 +810,7 @@ class App(BaseHTTPRequestHandler):
             rows = list(expense_rows(db, user, filters, limit=10_001))
             if len(rows)>10_000:
                 return self.page('Refine os filtros', '<p>O CSV aceita até 10 mil despesas. Selecione um período menor.</p><a href="/expenses">Voltar às despesas</a>', user, 400)
+            log_access(db, user, 'csv_export', 'expenses_csv')
             output = io.StringIO(newline='')
             writer = csv.writer(output, delimiter=';')
             writer.writerow(['ID', 'ID do colaborador', 'Colaborador', 'Data da despesa', 'Categoria',
@@ -811,7 +877,7 @@ class App(BaseHTTPRequestHandler):
 <button class="peek-button" type="button" data-peek="{peek}" data-peek-full="{href}" hidden aria-haspopup="dialog"
 aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">↗</span></button></div></th>{author}
 <td role="cell"><span class="mobile-label" aria-hidden="true">Data</span>{display_date(row['day'])}</td>
-<td role="cell">{status_badge(expense_status(row))}{waiting}</td>
+<td role="cell">{status_badge(approval_display(row))}{waiting}</td>
 <td role="cell" class="numeric"><span class="mobile-label" aria-hidden="true">Valor</span>{money(row['cents'])}</td></tr>''')
         return f'''<div class="table-scroll" role="region" aria-label="Lançamentos de despesas" tabindex="0">
 <table class="responsive-table" role="table"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Despesa</th>{people}
@@ -918,6 +984,11 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                 links.append(f'<p><a href="{href}">{label} #{row[column]}</a></p>')
         lineage = f'<div class="expense-lineage">{"".join(links)}</div>' if links else ''
         duplicate = '<p class="notice">Comprovante idêntico em outra despesa.</p>' if user['admin'] and row['duplicate'] else ''
+        first_approval = ''
+        if row['status'] == 'Pendente' and row['first_approver']:
+            day = display_date(operational_date(row['first_approved_at']).isoformat())
+            first_approval = (f'<p class="notice">Primeira aprovação registrada por {escape(row["first_approver"])} em {day}. '
+                              'Aguardando segundo aprovador.</p>')
         reason = f'<p class="notice">Justificativa: {escape(row["reason"])}</p>' if row['reason'] else ''
         if row['reversal_reason']:
             reason += f'<p class="notice">Motivo do estorno: {escape(row["reversal_reason"])}</p>'
@@ -930,10 +1001,10 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
             audit += f'<p class="expense-meta">Estorno registrado por {escape(row["reversed_by"])} em {day}.</p>'
         author = f'{escape(row["name"])} · ' if user['admin'] else ''
         return f'''<article class="card expense"><div class="expense-top"><div>
-{status_badge(expense_status(row))}
+{status_badge(approval_display(row))}
 <h3>{escape(row['category'])}</h3><p class="expense-meta">{author}{display_date(row['day'])}</p></div>
 <div class="expense-amount">{money(row['cents'])}</div></div>
-<p class="expense-description">{escape(row['description'])}</p>{expense_extra_details(row)}{audit}{reason}{lineage}
+<p class="expense-description">{escape(row['description'])}</p>{expense_extra_details(row)}{audit}{reason}{first_approval}{lineage}
 {receipt_link(row, user['admin'])}{duplicate}{action}</article>'''
 
     def review_page(self, db, user, expense_id, decision, error=None, reason='', *, return_to='/expenses'):
@@ -945,6 +1016,10 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
             'reject': ('Confirmar reprovação', 'Pendente', 'A reprovação libera a reserva de saldo.', 'Justificativa da reprovação'),
             'reverse': ('Confirmar estorno', 'Aprovada', 'O estorno registra um ajuste e devolve o valor à carteira.', 'Motivo do estorno'),
         }[decision]
+        awaiting_second = row['status'] == 'Pendente' and row['first_approver']
+        already_approved = bool(awaiting_second and row['first_approver_id'] == user['id'])
+        if decision == 'approve' and awaiting_second:
+            message = 'A segunda aprovação registra o débito no extrato.'
         details = f'''<dl class="details"><dt>Colaborador</dt><dd>{escape(row['name'])}</dd>
 <dt>Despesa</dt><dd>#{expense_id} · {display_date(row['day'])}</dd>
 <dt>Valor</dt><dd>{money(row['cents'])}</dd><dt>Categoria</dt><dd>{escape(row['category'])}</dd>
@@ -957,7 +1032,13 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
             details += f'<p class="notice" role="alert">A situação registrada é: {escape(state)}.</p>'
         elif blocked_receipt:
             details += '<p class="notice" role="alert">O comprovante deve ser verificado antes da aprovação.</p>'
+        elif already_approved:
+            details += '<p class="notice" role="alert">Você já registrou a primeira aprovação. Um segundo aprovador diferente precisa confirmar.</p>'
         else:
+            if awaiting_second:
+                day = display_date(operational_date(row['first_approved_at']).isoformat())
+                details += (f'<p class="notice">Primeira aprovação registrada por {escape(row["first_approver"])} em {day}. '
+                            f'Despesas acima de {money(APPROVAL_LIMIT_CENTS)} precisam de dois aprovadores diferentes.</p>')
             reason_attr, reason_message = field_message(error, 'reason')
             field = ('' if not reason_label else f'''<label>{reason_label}
 <input name="reason" value="{escape(reason)}" maxlength="300" required{reason_attr}></label>{reason_message}''')
@@ -965,7 +1046,7 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
             fields = f'''<input type="hidden" name="return_to" value="{escape(return_to)}">
 {alert}<p>{message}</p>{field}<button class="button">{title}</button>'''
             details += self.form(f'/review/{expense_id}/{decision}', user, fields)
-        status = 409 if state != expected or blocked_receipt or isinstance(error, Conflict) else (400 if error else 200)
+        status = 409 if state != expected or blocked_receipt or already_approved or isinstance(error, Conflict) else (400 if error else 200)
         preview = ''
         if row['checked'] and row['mime'] in ('image/jpeg', 'image/png'):
             url = f'/attachment/{expense_id}/view'
@@ -1056,6 +1137,7 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
         columns = ('opening', 'credited', 'approved', 'adjustments', 'closing')
         column_names = ('Saldo inicial', 'Adiantamentos', 'Despesas aprovadas', 'Ajustes', 'Saldo final')
         if path == '/closing.csv':
+            log_access(db, user, 'csv_export', 'closing_csv')
             output = io.StringIO(newline='')
             writer = csv.writer(output, delimiter=';')
             writer.writerow(['ID do colaborador', 'Colaborador', 'Início', 'Fim', *column_names])
@@ -1192,8 +1274,9 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                             self.reverse_expense(db, user, int(review[1]), fields)
                             result = 'expense_reversed'
                         else:
-                            self.review(db, user, int(review[1]), review[2], fields)
-                            result = 'approved' if review[2] == 'approve' else 'rejected'
+                            outcome = self.review(db, user, int(review[1]), review[2], fields)
+                            result = {'approved': 'approved', 'first_approval': 'first_approved',
+                                      'rejected': 'rejected'}[outcome]
                     else:
                         self.reverse_credit(db, user, int(reversal[1]), fields)
                         result = 'reversed'
@@ -1275,8 +1358,10 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
 
     def change_own_password(self, db, user, fields):
         new = fields.get('new_password', '')
-        if not MIN_PASSWORD_LENGTH <= len(new) <= 128:
-            return self.password_page(user, f'A nova senha deve ter entre {MIN_PASSWORD_LENGTH} e 128 caracteres.', 400)
+        try:
+            validate_password(new)
+        except ValueError as exc:
+            return self.password_page(user, str(exc), 400)
         if new != fields.get('confirmation'):
             return self.password_page(user, 'A confirmação da senha está diferente.', 400)
         if not self.reserve_auth_attempt(user['email']):
@@ -1399,14 +1484,19 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
         if expense['status'] != 'Pendente':
             if expense['status'] != status or (decision == 'reject' and reason != expense['reason']):
                 raise Conflict('A despesa já possui uma decisão registrada.')
-            return
+            return 'approved' if decision == 'approve' else 'rejected'
         if decision == 'reject' and not 0 < len(reason) <= 300:
             raise FormError('Informe a justificativa da reprovação.', 'reason')
         if decision == 'approve' and not db.execute('SELECT 1 FROM receipt_checks WHERE expense_id=?', (expense_id,)).fetchone():
             raise Conflict('O comprovante deve ser verificado antes da aprovação.')
+        if decision == 'approve' and record_first_approval(db, user, expense):
+            return 'first_approval'
         db.execute('UPDATE expenses SET status=?,reviewer=?,reason=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?', (status,user['id'],reason if decision=='reject' else None, expense['id']))
         if decision=='approve':
             db.execute('INSERT INTO ledger(user_id,actor,cents,expense,note) VALUES(?,?,?,?,?)', (expense['user_id'],user['id'],-expense['cents'],expense['id'],f"Despesa #{expense['id']} · {expense['category']}"))
+        if decision == 'reject':
+            db.execute('DELETE FROM expense_approvals WHERE expense_id=?', (expense_id,))
+        return 'approved' if decision == 'approve' else 'rejected'
 
     def reverse_expense(self, db, user, expense_id, fields):
         original = db.execute('''
@@ -1550,11 +1640,13 @@ def read_new_password(parser, prompt, cancelled):
 
     try:
         password = getpass.getpass(f'{prompt} (mínimo {MIN_PASSWORD_LENGTH} caracteres): ')
-        if not MIN_PASSWORD_LENGTH <= len(password) <= 128:
-            parser.error(f'A senha deve ter entre {MIN_PASSWORD_LENGTH} e 128 caracteres.')
         confirmation = getpass.getpass('Confirme a senha: ')
     except (KeyboardInterrupt, EOFError):
         parser.exit(1, f'\n{cancelled}\n')
+    try:
+        validate_password(password)
+    except ValueError as exc:
+        parser.error(str(exc))
     if password != confirmation:
         parser.error('A confirmação da senha está diferente.')
     return password

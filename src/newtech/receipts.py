@@ -98,7 +98,7 @@ def check_pdf_structure(path):
         if reader.is_encrypted:
             return False
         root = reader.root_object
-        if any(key in root for key in ('/OpenAction', '/AA', '/AcroForm', '/Names')):
+        if any(key in root for key in ('/OpenAction', '/AA', '/AcroForm', '/Names', '/JS')):
             return False
         if not 1 <= len(reader.pages) <= 50:
             return False

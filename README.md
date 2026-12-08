@@ -129,6 +129,47 @@ $restaurado = Join-Path $env:LOCALAPPDATA 'NewTech\restaurado-01.sqlite3'
 
 Confira a restauração em uma instância separada antes de adotá-la como banco principal. O comando de restauração exige um destino novo.
 
+O backup **não é criptografado**: guarde as cópias numa pasta privada com acesso limitado (é a mesma pasta recomendada acima). A criptografia do backup fica para depois, quando houver uma biblioteca disponível sem custo adicional.
+
+### Backup agendado (gratuito)
+
+O `backup` não tem agendamento próprio; use as ferramentas gratuitas do sistema. O destino precisa ser novo a cada execução, por isso os exemplos abaixo geram o nome com a data do dia.
+
+Windows — salve como `backup-diario.ps1` e crie a tarefa no Agendador de Tarefas:
+
+```powershell
+$destino = "C:\backups\newtech-$(Get-Date -Format yyyyMMdd).sqlite3"
+C:\caminho-do-projeto\.venv\Scripts\python.exe -m newtech backup $destino
+```
+
+```powershell
+schtasks /create /tn "NewTech backup diário" /tr "powershell -ExecutionPolicy Bypass -File C:\caminho-do-projeto\backup-diario.ps1" /sc daily /st 02:00
+```
+
+Linux — adicione ao cron do usuário (`crontab -e`):
+
+```cron
+0 2 * * * /caminho-do-projeto/.venv/bin/python -m newtech backup /caminho/backups/newtech-$(date +\%Y\%m\%d).sqlite3
+```
+
+Confira o primeiro backup agendado e teste a restauração de tempos em tempos.
+
+## Acesso na rede local (opcional)
+
+O padrão é local: `serve` escuta somente em `127.0.0.1` e o navegador só aceita esse endereço (ou `localhost`). Para liberar o acesso na rede local, informe o endereço de escuta:
+
+```powershell
+.\.venv\Scripts\python.exe -m newtech serve --host 0.0.0.0
+```
+
+Com `--host 0.0.0.0` o servidor aceita os endereços de rede local da máquina; com um IP específico (`--host 192.168.0.10`), aceita somente aquele endereço. Se ao iniciar aparecer o aviso "nenhum endereço de rede local detectado", o acesso continua só em `127.0.0.1` — nesse caso, informe o IP da máquina com `--host <ip>`. Use `--host 0.0.0.0` apenas numa **rede local confiável** e com o MFA ativo para as contas do financeiro. **Nunca exponha o servidor direto na internet sem HTTPS** — para acesso externo, use um proxy reverso com HTTPS na frente.
+
+Sem Docker: o projeto roda direto com Python e SQLite, sem imagem, sem container e sem nenhum serviço pago. O banco continua sendo o arquivo SQLite local.
+
+## Trilha de auditoria
+
+O financeiro pode consultar os acessos sensíveis em `/admin/access-log` (também no menu de busca, Ctrl+K): visualização e download de comprovantes, abertura de carteira de outro colaborador e exportações de CSV. A trilha é somente leitura e não pode ser alterada nem apagada.
+
 ## Testes
 
 ```powershell
@@ -147,5 +188,3 @@ make test
 make lint      # ruff + mypy
 make format    # ruff format
 ```
-
-A configuração local atende somente em loopback. Uma publicação em rede exige configuração de produção com HTTPS e políticas de sessão; o MFA para o financeiro já está ativo.

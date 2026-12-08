@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import html
 import io
+import ipaddress
 import logging
 import os
 import re
@@ -51,6 +52,7 @@ APPROVAL_LIMIT_CENTS = 100_000
 DEFAULT_PORT = 8765
 MFA_CHALLENGE_SECONDS = 600
 MFA_SETUP_SECONDS = 1800
+ALL_INTERFACES = '0.0.0.0'  # noqa: S104 -- valor de --host para escutar em todas as interfaces
 EXPIRED_SESSION_COOKIE = 'newtech=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL,
@@ -111,6 +113,7 @@ CREATE INDEX IF NOT EXISTS ledger_user ON ledger(user_id);
 CREATE INDEX IF NOT EXISTS ledger_date ON ledger(created_at);
 CREATE TRIGGER IF NOT EXISTS ledger_no_update BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE TRIGGER IF NOT EXISTS ledger_no_delete BEFORE DELETE ON ledger BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE INDEX IF NOT EXISTS access_log_created ON access_log(created_at);
 '''
 
 @contextlib.contextmanager
@@ -196,6 +199,22 @@ def log_access(db, user, action, target_type, target_id=None):
     db.execute('INSERT INTO access_log(actor,action,target_type,target_id) VALUES(?,?,?,?)',
                (user['id'], action, target_type, target_id))
     log.info('acesso actor=%s action=%s target=%s:%s', user['id'], action, target_type, target_id)
+
+ACCESS_ACTION_LABELS = {'receipt_view': 'Visualização de comprovante', 'receipt_download': 'Download de comprovante',
+                        'wallet_view': 'Abertura de carteira', 'csv_export': 'Exportação de CSV'}
+
+def access_target_label(target_type, target_id):
+    if target_type == 'expense':
+        return f'Despesa #{target_id}'
+    if target_type == 'user':
+        return f'Colaborador #{target_id}'
+    if target_type == 'wallet':
+        return f'Carteira #{target_id}'
+    if target_type == 'expenses_csv':
+        return 'Despesas (CSV)'
+    if target_type == 'closing_csv':
+        return 'Fechamento (CSV)'
+    return target_type
 
 def money(cents):
     return ('-R$ ' if cents < 0 else 'R$ ') + f'{abs(cents)//100:,}'.replace(',', '.') + f',{abs(cents)%100:02d}'
@@ -382,6 +401,7 @@ def workspace_dialogs(items, is_admin):
                  ('/account/password', 'Alterar senha', 'settings')]
     if is_admin:
         shortcuts.insert(-1, ('/expenses?status=Pendente&receipt=waiting', 'Comprovantes em verificação', 'expense'))
+        shortcuts.insert(-1, ('/admin/access-log', 'Trilha de auditoria', 'report'))
     options = ''.join(f'<li><a href="{escape(href)}" data-command-link>{format_icon(icon)}{label}<span aria-hidden="true">↗</span></a></li>'
                       for href, label, icon in shortcuts)
     return f'''<dialog class="command-dialog" aria-labelledby="command-title" data-command-dialog>
@@ -595,13 +615,6 @@ class App(BaseHTTPRequestHandler):
             return self.serve(421)
         location = urlsplit(self.path)
         path = location.path
-        if path == '/health':
-            try:
-                with database() as db:
-                    db.execute('SELECT 1').fetchone()
-                return self.serve(200, json.dumps({'status': 'ok'}).encode('utf-8'), 'application/json')
-            except Exception:
-                return self.serve(503, json.dumps({'status': 'error'}).encode('utf-8'), 'application/json')
         if path in STATIC_FILES:
             filename, mime = STATIC_FILES[path]
             return self.serve(200, (ASSETS / filename).read_bytes(), mime)
@@ -638,6 +651,10 @@ class App(BaseHTTPRequestHandler):
                         disposition = 'inline' if match[2] else 'attachment'
                         return self.serve(200, expense['attachment'], expense['mime'], [('Content-Disposition', f'{disposition}; filename="comprovante.{extension}"')])
                 return self.page('Comprovante indisponível', '<a href="/">Voltar</a>', user, 404)
+            if path == '/admin/access-log':
+                if not user or not user['admin']:
+                    return self.page('Acesso recusado', '<a href="/">Voltar</a>', user, 403)
+                return self.access_log_page(db, user, location.query)
             review = re.fullmatch(r'/review/([0-9]{1,18})/(approve|reject|reverse)', path)
             reversal = re.fullmatch(r'/reversal/([0-9]{1,18})', path)
             if review or reversal or path in ('/closing', '/closing.csv'):
@@ -1141,6 +1158,30 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
         content += self.form('/credit/edit', user, hidden + '<button class="button secondary">Editar dados</button>')
         return self.page('Confirmar adiantamento', self.confirmation_card(content, '/wallets'), user)
 
+    def access_log_page(self, db, user, query):
+        try:
+            params = parse_qs(query, max_num_fields=6)
+            page = int(params.get('page', ['1'])[0])
+            if not 1 <= page <= 50_000:
+                raise ValueError
+        except ValueError:
+            return self.page('Parâmetros inválidos', '<a href="/admin/access-log">Voltar à trilha de auditoria</a>', user, 400)
+        rows = db.execute('''
+            SELECT a.*, u.name AS actor_name FROM access_log a JOIN users u ON u.id=a.actor
+            ORDER BY a.id DESC LIMIT ? OFFSET ?
+        ''', (PAGE_SIZE + 1, (page - 1) * PAGE_SIZE)).fetchall()
+        has_next = len(rows) > PAGE_SIZE
+        rows = rows[:PAGE_SIZE]
+        items = ''.join(f'''<tr><td>{escape(operational_date(row['created_at']).strftime('%d/%m/%Y'))}</td>
+<td>{escape(row['actor_name'])}</td><td>{escape(ACCESS_ACTION_LABELS.get(row['action'], row['action']))}</td>
+<td>{escape(access_target_label(row['target_type'], row['target_id']))}</td></tr>'''
+                        for row in rows)
+        body = '<p class="empty">Nenhum acesso registrado.</p>' if not rows else f'''<div class="table-scroll"><table>
+<thead><tr><th>Data</th><th>Usuário</th><th>Ação</th><th>Alvo</th></tr></thead><tbody>{items}</tbody></table></div>'''
+        content = f'''<section class="card"><p class="panel-hint">Trilha somente leitura dos acessos a comprovantes, carteiras e exportações.</p>
+{body}{pager('/admin/access-log', {}, page, has_next)}</section>'''
+        return self.page('Trilha de auditoria', content, user)
+
     def reversal_page(self, db, user, credit_id, error=None, reason=''):
         row = db.execute('''
             SELECT l.id,l.cents,l.note,u.name,r.adjustment_id
@@ -1236,8 +1277,10 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
             for part in message.iter_parts():
                 name = part.get_param('name', header='content-disposition')
                 payload = part.get_payload(decode=True)
-                if name in fields or not name or len(fields) >= 12 or payload is None:
+                if name in fields or not name or len(fields) >= 20 or payload is None:
                     raise ValueError('Formulário inválido.')
+                # O formulário de despesa usa hoje 12 campos; o limite 20 deixa folga
+                # para campos futuros sem aceitar envios fora do padrão.
                 if name in ('attachment', 'camera_attachment'):
                     fields[name] = payload
                 elif len(payload) <= 2048:
@@ -1382,9 +1425,10 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
             message = str(exc) if type(exc) is ValueError and str(exc).endswith('.') else 'Confira os dados e tente novamente.'
             return self.page('Não foi possível concluir', f'<p class="notice">{escape(message)}</p><a href="/">Voltar</a>', user, 400)
         except sqlite3.OperationalError as exc:
-            if 'locked' not in str(exc) and 'busy' not in str(exc):
-                raise
-            return self.page('Banco ocupado', '<p>Aguarde alguns segundos e volte para tentar novamente.</p><a href="/">Voltar</a>', user, 503, [('Retry-After', '5')])
+            if 'locked' in str(exc) or 'busy' in str(exc):
+                return self.page('Banco ocupado', '<p>Aguarde alguns segundos e volte para tentar novamente.</p><a href="/">Voltar</a>', user, 503, [('Retry-After', '5')])
+            log.exception('Erro inesperado do banco: %s', exc)
+            return self.page('Erro interno', '<p>Não foi possível concluir a operação. Tente novamente.</p><p><a href="/">Voltar</a></p>', user, 500)
 
     def reserve_auth_attempt(self, email):
         import time
@@ -1869,6 +1913,47 @@ def read_new_password(parser, prompt, cancelled):
     return password
 
 
+def local_addresses():
+    """Endereços IPv4 da máquina para aceitar Host quando o servidor escuta em todas as interfaces.
+
+    A descoberta é melhor esforço: se nenhum endereço for encontrado (ex.: rede
+    restrita), a lista fica vazia e o acesso continua só em loopback.
+    """
+    addresses = set()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(('10.255.255.255', 1))
+            addresses.add(probe.getsockname()[0])
+    except OSError:
+        pass
+    try:
+        addresses.add(socket.gethostbyname(socket.gethostname()))
+    except OSError:
+        pass
+    try:
+        for family, _, _, _, sockaddr in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            if family == socket.AF_INET:
+                addresses.add(sockaddr[0])
+    except OSError:
+        pass
+    return sorted(address for address in addresses if not address.startswith('127.'))
+
+
+def allowed_origins(host, port):
+    """Origens HTTP aceitas para o endereço configurado em --host (e somente ele).
+
+    O padrão é local (127.0.0.1/localhost). Com --host 0.0.0.0, aceita também os
+    endereços de rede local da máquina; com um IP específico, aceita só ele.
+    """
+    if host in ('127.0.0.1', 'localhost'):
+        addresses = ('127.0.0.1', 'localhost')
+    elif host == ALL_INTERFACES:
+        addresses = ('127.0.0.1', 'localhost', *local_addresses())
+    else:
+        addresses = (host,)
+    return {f'{address}:{port}': f'http://{address}:{port}' for address in addresses}
+
+
 def main():
     import threading
     load_dotenv()
@@ -1876,6 +1961,8 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     serve = commands.add_parser('serve')
     serve.add_argument('--port', type=int, default=DEFAULT_PORT)
+    serve.add_argument('--host', default='127.0.0.1',
+                       help='endereço de escuta (padrão 127.0.0.1, só local; 0.0.0.0 libera a rede local)')
     add = commands.add_parser('add-user')
     add.add_argument('role', choices=['admin','employee'])
     add.add_argument('email')
@@ -1893,6 +1980,11 @@ def main():
     restore.add_argument('destination', type=Path)
     commands.add_parser('migrate-local', help='copiar o banco do projeto para o perfil local')
     args = parser.parse_args()
+    if args.command == 'serve' and args.host != 'localhost':
+        try:
+            ipaddress.ip_address(args.host)
+        except ValueError:
+            parser.error('Informe um endereço IP válido em --host (ex.: 127.0.0.1 ou 0.0.0.0).')
     if args.command in ('backup', 'restore', 'migrate-local'):
         if args.command == 'migrate-local' and 'NEWTECH_DATABASE' in os.environ:
             parser.error('Remova NEWTECH_DATABASE para migrar o banco padrão do projeto.')
@@ -1977,16 +2069,18 @@ def main():
             parser.error(str(exc))
         print(f'Comprovante #{args.expense_id} liberado.')
         return
-    server = ThreadingHTTPServer(('127.0.0.1',args.port),App)
-    hosts = [f'{address}:{server.server_port}' for address in ('127.0.0.1', 'localhost')]
-    server.origins = {host: f'http://{host}' for host in hosts}
+    bind = '127.0.0.1' if args.host == 'localhost' else args.host
+    server = ThreadingHTTPServer((bind, args.port), App)  # noqa: S104 -- escuta em 0.0.0.0 só com --host explícito
+    server.origins = allowed_origins(args.host, server.server_port)
+    if args.host == ALL_INTERFACES and len(server.origins) == 2:
+        print('Aviso: nenhum endereço de rede local detectado; o acesso continua só em 127.0.0.1.')
     server.login_lock = threading.Lock()
     server.login_attempts = {}
     server.write_lock = threading.Lock()
     server.write_attempts = {}
     if DB == LEGACY_DB:
         print('Banco na pasta do projeto. Para migrar, pare o servidor e execute python app.py migrate-local.')
-    print(server.origins[hosts[0]], flush=True)
+    print(next(iter(server.origins.values())), flush=True)
     with server:
         server.serve_forever()
 

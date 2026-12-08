@@ -1,7 +1,9 @@
 import concurrent.futures
 from contextlib import closing
+from contextlib import redirect_stderr
 from contextlib import redirect_stdout
 import csv
+import datetime as dt
 import http.client
 import io
 import json
@@ -17,8 +19,11 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from PIL import Image
+from pypdf import PdfWriter
+from pypdf.generic import NameObject, TextStringObject
 
 from newtech import app, totp
+from newtech.receipts import check_pdf_structure
 from newtech.reporting import closing_period, closing_rows, operational_date
 
 MFA_TEST_SECRET = 'JBSWY3DPEHPK3PXP'  # noqa: S105 — segredo de teste (base32 de "Hello!"), não é senha
@@ -36,7 +41,6 @@ class MigrationGuardTest(unittest.TestCase):
         with app.reserve_legacy_port(port):
             with socket.socket() as next_server, self.assertRaises(OSError):
                 next_server.bind(('127.0.0.1', port))
-
 
 class Client:
     def __init__(self, server):
@@ -103,7 +107,6 @@ class Client:
             raise AssertionError(f'Unexpected login step: {status}')
         self.csrf = re.search(rb'name="csrf" value="([a-f0-9]+)"', body)[1].decode()
 
-
 class AppTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -131,7 +134,6 @@ class AppTest(unittest.TestCase):
         self.admin, self.employee = Client(self.server), Client(self.server)
         self.admin.login('fin@test.local', MFA_TEST_SECRET)
         self.employee.login('field@test.local')
-
     def credit(self, cents='500', key='a'):
         fields = dict(csrf=self.admin.csrf, employee=2, amount=cents, note='Visita técnica', request_key=key*32)
         status, page, _ = self.admin.request('/credit/confirm', fields)
@@ -149,7 +151,6 @@ class AppTest(unittest.TestCase):
         png = io.BytesIO()
         Image.new('RGB', (20, 20), 'white').save(png, 'PNG')
         return png.getvalue()
-
     def submit(self, value='120', key='b', attachment=None, *, original=None, client=None, **extra):
         client = client or self.employee
         fields = dict(csrf=client.csrf, request_key=key*32, amount=value,
@@ -157,19 +158,22 @@ class AppTest(unittest.TestCase):
         if original is not None:
             fields['original'] = original
         return client.request('/expense', {**fields, **extra}, self.image() if attachment is None else attachment)
-
     def balances(self):
         with app.database() as db:
             return app.balances(db, 2)
-
-    def test_confirm_reject_approve_and_retry(self):
+    def test_credit_confirmation_is_idempotent_by_request_key(self):
         fields = self.credit()
         self.assertEqual(self.admin.request('/credit', fields)[0], 303)
         self.assertEqual(self.admin.request('/credit', dict(fields, amount='550'))[0], 409)
+    def test_expense_submission_is_idempotent_by_request_key(self):
+        self.credit()
         self.assertEqual(self.submit()[0], 303)
         self.assertEqual(self.submit()[0], 303)
         self.assertEqual(self.submit('121')[0], 409)
         self.assertEqual(self.balances(), (50000, 38000))
+    def test_review_pages_enforce_role_and_reject_requires_reason(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
         self.assertEqual(self.employee.request('/review/1/approve')[0], 403)
         approval = self.admin.request('/review/1/approve')[1]
         rejection = self.admin.request('/review/1/reject')[1]
@@ -179,6 +183,10 @@ class AppTest(unittest.TestCase):
         self.assertEqual(self.admin.request('/review/1/reject', dict(csrf=self.admin.csrf, reason=''))[0], 400)
         self.assertEqual(self.admin.request('/review/1/reject', dict(csrf=self.admin.csrf, reason='Revisar'))[0], 303)
         self.assertEqual(self.balances(), (50000, 50000))
+    def test_rejected_expense_cannot_be_approved_and_approval_is_idempotent(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.admin.request('/review/1/reject', {'csrf': self.admin.csrf, 'reason': 'Revisar'})[0], 303)
         status, body, _ = self.admin.request('/review/1/approve', dict(csrf=self.admin.csrf))
         self.assertEqual(status, 409)
         self.assertIn(b'Reprovada', body)
@@ -186,7 +194,6 @@ class AppTest(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.admin.request('/review/2/approve', dict(csrf=self.admin.csrf))[0], 303)
         self.assertEqual(self.balances(), (38000, 38000))
-
     def test_parallel_reservations_and_preserved_fields(self):
         self.credit()
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
@@ -197,7 +204,6 @@ class AppTest(unittest.TestCase):
         self.assertIn(b'value="380"', error)
         self.assertIn('Visita técnica'.encode(), error)
         self.assertEqual(self.balances(), (50000, 12000))
-
     def test_parallel_conflicting_reviews_record_one_outcome(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
@@ -210,7 +216,6 @@ class AppTest(unittest.TestCase):
         self.assertEqual(sorted([approval[0], rejection[0]]), [303, 409])
         expected = (38000, 38000) if approval[0] == 303 else (50000, 50000)
         self.assertEqual(self.balances(), expected)
-
     def test_quarantine_and_permissions(self):
         self.credit()
         self.assertEqual(self.submit(attachment=b'not a receipt')[0], 400)
@@ -226,7 +231,6 @@ class AppTest(unittest.TestCase):
         outsider = Client(self.server)
         outsider.login('other@test.local')
         self.assertEqual(outsider.request('/attachment/2')[0], 404)
-
     def test_close_reversal_and_verified_backup(self):
         self.credit()
         self.assertEqual(self.admin.request('/reversal/1')[0], 200)
@@ -262,7 +266,6 @@ class AppTest(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             app.copy_database(invalid, unpublished)
         self.assertFalse(unpublished.exists())
-
     def test_timezone_cutoff_and_ledger_opening(self):
         with app.database() as db:
             for cents, timestamp in [(10000, '2026-11-26 02:59:59'), (20000, '2026-11-26 03:00:00'),
@@ -272,7 +275,6 @@ class AppTest(unittest.TestCase):
             row = next(row for row in closing_rows(db, start, end) if row['id'] == 2)
             self.assertEqual((row['opening'], row['credited'], row['closing']), (10000, 50000, 60000))
         self.assertEqual(operational_date('2026-11-27 02:59:59').isoformat(), '2026-11-26')
-
     def test_change_password_revokes_only_the_selected_account(self):
         with (
             patch.object(sys, 'argv', ['app.py', 'change-password', 'fin@test.local']),
@@ -286,7 +288,6 @@ class AppTest(unittest.TestCase):
         client = Client(self.server)
         self.assertEqual(client.login_status('fin@test.local', 'test-password'), 401)
         self.assertEqual(client.login_status('fin@test.local', 'nova-senha-teste'), 303)
-
     def test_web_password_change_requires_session_csrf_and_current_password(self):
         path = '/account/password'
         new_password = 'senha-nova-de-teste'
@@ -309,7 +310,6 @@ class AppTest(unittest.TestCase):
         client = Client(self.server)
         self.assertEqual(client.login_status('fin@test.local', 'test-password'), 401)
         self.assertEqual(client.login_status('fin@test.local', new_password), 303)
-
     def test_wallet_navigation_and_access_by_role(self):
         self.credit()
         self.assertIn(b'href="/wallets"', self.employee.request('/')[1])
@@ -325,7 +325,6 @@ class AppTest(unittest.TestCase):
         self.assertNotIn(b'href="/wallets/3"', directory)
         self.assertIn(b'Revisar adiantamento', self.admin.request('/wallets/2')[1])
         self.assertEqual(self.admin.request('/assets/newtech-identidade.jpeg')[0], 200)
-
     def test_filters_detail_and_export_use_the_same_scope(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
@@ -344,7 +343,6 @@ class AppTest(unittest.TestCase):
         outsider.login('other@test.local')
         self.assertEqual(outsider.request('/expenses/1')[0], 404)
         self.assertNotIn(b'href="/expenses/1', outsider.request('/expenses?person=2')[1])
-
     def test_review_preserves_queue_and_serves_verified_image(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
@@ -364,7 +362,6 @@ class AppTest(unittest.TestCase):
         code, _, location = self.admin.request(review_path, {'csrf': self.admin.csrf, 'return_to': queue})
         self.assertEqual(code, 303)
         self.assertTrue(location.startswith(queue + '&notice='))
-
     def test_expense_preview_keeps_permissions_and_review_context(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
@@ -382,21 +379,29 @@ class AppTest(unittest.TestCase):
         outsider = Client(self.server)
         outsider.login('other@test.local')
         self.assertEqual(outsider.request(path)[0], 404)
-
     def test_dashboard_spend_periods_follow_role_scope(self):
-        self.credit()
-        today = app.dt.datetime.now(app.SAO_PAULO).date().isoformat()
-        self.assertEqual(self.submit(day=today)[0], 303)
-        self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
-        weekly = self.admin.request('/')[1]
-        month = self.employee.request('/?period=28')[1]
-        self.assertEqual(weekly.count(b'class="trend-column"'), 7)
-        self.assertEqual(month.count(b'class="trend-column"'), 4)
-        self.assertIn(b'class="trend-total">R$ 120,00', month)
-        outsider = Client(self.server)
-        outsider.login('other@test.local')
-        self.assertIn(b'class="trend-total">R$ 0,00', outsider.request('/')[1])
+        # Data/hora fixa: o teste usava a hora real e podia virar o período perto
+        # da meia-noite (virada de mês). 15/11/2026, 12h, fica longe de qualquer corte.
+        frozen = dt.datetime(2026, 11, 15, 12, 0, tzinfo=app.SAO_PAULO)
 
+        class FrozenDatetime(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return frozen if tz is None else frozen.astimezone(tz)
+
+        with patch.object(app.dt, 'datetime', FrozenDatetime):
+            self.credit()
+            today = app.dt.datetime.now(app.SAO_PAULO).date().isoformat()
+            self.assertEqual(self.submit(day=today)[0], 303)
+            self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 303)
+            weekly = self.admin.request('/')[1]
+            month = self.employee.request('/?period=28')[1]
+            self.assertEqual(weekly.count(b'class="trend-column"'), 7)
+            self.assertEqual(month.count(b'class="trend-column"'), 4)
+            self.assertIn(b'class="trend-total">R$ 120,00', month)
+            outsider = Client(self.server)
+            outsider.login('other@test.local')
+            self.assertIn(b'class="trend-total">R$ 0,00', outsider.request('/')[1])
     def test_expense_reversal_reconciles_ledger_and_allows_a_linked_correction(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
@@ -424,7 +429,6 @@ class AppTest(unittest.TestCase):
         self.assertIn(b'Valor incorreto', self.employee.request('/expenses/1/resubmit')[1])
         self.assertEqual(self.submit('105', key='c', original=1)[0], 303)
         self.assertEqual(self.balances(), (50000, 39500))
-
     def test_category_fields_are_validated_and_saved(self):
         self.credit()
         response = self.submit(category='Combustível')
@@ -440,8 +444,7 @@ class AppTest(unittest.TestCase):
         self.assertEqual(self.submit(key='c', category='Compra de material')[0], 400)
         self.assertEqual(self.submit(key='c', category='Compra de material', site='Obra Norte')[0], 303)
         self.assertIn(b'Obra Norte', self.admin.request('/expenses/2')[1])
-
-    def test_employee_resubmits_rejected_expense_once_with_auditable_history(self):
+    def test_resubmit_is_only_available_after_rejection(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
         url = '/expenses/1/resubmit'
@@ -451,8 +454,13 @@ class AppTest(unittest.TestCase):
             'csrf': self.admin.csrf, 'reason': 'Anexar foto legível'
         })[0], 303)
         self.assertEqual(self.balances(), (50000, 50000))
-
-        code, page, _ = self.employee.request(url)
+    def test_resubmit_form_shows_reason_and_preserves_values(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.admin.request('/review/1/reject', {
+            'csrf': self.admin.csrf, 'reason': 'Anexar foto legível'
+        })[0], 303)
+        code, page, _ = self.employee.request('/expenses/1/resubmit')
         self.assertEqual(code, 200)
         self.assertIn('Anexar foto legível'.encode(), page)
         self.assertIn(b'value="120,00"', page)
@@ -460,12 +468,22 @@ class AppTest(unittest.TestCase):
         invalid, preserved, _ = self.submit(key='c', original=1, attachment=b'invalid')
         self.assertEqual(invalid, 400)
         self.assertIn(b'name="original" value="1"', preserved)
-
+    def test_resubmit_is_forbidden_for_other_employees(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.admin.request('/review/1/reject', {
+            'csrf': self.admin.csrf, 'reason': 'Anexar foto legível'
+        })[0], 303)
         outsider = Client(self.server)
         outsider.login('other@test.local')
-        self.assertEqual(outsider.request(url)[0], 404)
+        self.assertEqual(outsider.request('/expenses/1/resubmit')[0], 404)
         self.assertEqual(self.submit(key='c', original=1, client=outsider)[0], 404)
-
+    def test_parallel_corrections_record_one_and_keep_history(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.admin.request('/review/1/reject', {
+            'csrf': self.admin.csrf, 'reason': 'Anexar foto legível'
+        })[0], 303)
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             corrections = list(pool.map(lambda key: self.submit('105', key, original=1), ['c', 'd']))
         self.assertEqual(sorted(reply[0] for reply in corrections), [303, 409])
@@ -485,14 +503,12 @@ class AppTest(unittest.TestCase):
         self.assertEqual([row['ID da despesa original'] for row in rows], ['1'])
         self.assertEqual(self.admin.request('/review/2/approve', {'csrf': self.admin.csrf})[0], 303)
         self.assertEqual(self.balances(), (39500, 39500))
-
     def test_closing_html_endpoint_admin_only(self):
         self.credit()
         status, body, _ = self.admin.request('/closing')
         self.assertEqual(status, 200)
         self.assertIn(b'Fechamento', body)
         self.assertEqual(self.employee.request('/closing')[0], 403)
-
     def test_closing_csv_export(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
@@ -505,7 +521,6 @@ class AppTest(unittest.TestCase):
         self.assertEqual(rows[0][1], 'Colaborador')
         ids = {row[0] for row in rows[1:]}
         self.assertIn('2', ids)
-
     def test_change_password_cli_requires_typed_confirmation_and_logs(self):
         with (
             patch.object(sys, 'argv', ['app.py', 'change-password', 'fin@test.local']),
@@ -519,7 +534,6 @@ class AppTest(unittest.TestCase):
         client = Client(self.server)
         self.assertEqual(client.login_status('fin@test.local', 'nova-senha-teste'), 401)
         self.assertEqual(client.login_status('fin@test.local', 'test-password'), 303)
-
     def test_change_password_cli_logs_operator_and_result(self):
         with (
             patch.object(sys, 'argv', ['app.py', 'change-password', 'fin@test.local']),
@@ -532,7 +546,6 @@ class AppTest(unittest.TestCase):
         calls = [str(call) for call in mock_log.warning.call_args_list]
         self.assertTrue(any('fin@test.local' in call and 'concluida' in call for call in calls),
                         f'log de auditoria ausente: {calls}')
-
     def test_duplicate_receipt_warning_on_review_page(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
@@ -546,7 +559,6 @@ class AppTest(unittest.TestCase):
         status, review, _ = self.admin.request('/review/3/approve')
         self.assertEqual(status, 200)
         self.assertNotIn('Comprovante idêntico em outra despesa'.encode(), review)
-
     def test_expired_session_is_rejected(self):
         with app.database() as db:
             db.execute('UPDATE sessions SET expires=unixepoch()-1')
@@ -554,7 +566,6 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b'Entre com a sua conta NewTech.', body)
         self.assertEqual(self.admin.request('/review/1/approve', {'csrf': self.admin.csrf})[0], 401)
-
     def test_post_with_foreign_origin_and_missing_csrf_is_rejected(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
@@ -563,21 +574,18 @@ class AppTest(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertEqual(self.admin.request('/review/1/approve', {'csrf': ''})[0], 403)
         self.assertEqual(self.admin.request('/review/1/approve', fields)[0], 303)
-
     def test_login_rate_limit_blocks_repeated_failures(self):
         client = Client(self.server)
         for _ in range(8):
             self.assertEqual(client.login_status('fin@test.local', 'senha-errada'), 401)
         self.assertEqual(client.login_status('fin@test.local', 'senha-errada'), 429)
         self.assertEqual(client.login_status('fin@test.local', 'test-password'), 429)
-
     def test_asset_and_attachment_traversal(self):
         self.assertEqual(self.admin.request('/assets/../app.py')[0], 404)
         self.assertEqual(self.admin.request('/assets/%2e%2e/app.py')[0], 404)
         self.assertEqual(self.admin.request('/attachment/abc')[0], 404)
         self.assertEqual(self.admin.request('/attachment/9999999999999999999')[0], 404)
         self.assertEqual(self.admin.request('/assets/newtech-identidade.jpeg')[0], 200)
-
     def test_corrupted_receipts_and_hostile_input(self):
         self.credit()
         valid = self.image()
@@ -591,11 +599,9 @@ class AppTest(unittest.TestCase):
         status, listing, _ = self.employee.request('/expenses?' + query)
         self.assertEqual(status, 200)
         self.assertNotIn(b'/expenses/1?', listing)
-
     def test_database_uses_wal(self):
         with app.database() as db:
             self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
-
     def test_second_approver_required_above_limit(self):
         self.credit(cents='2000')
         self.assertEqual(self.submit('1200')[0], 303)
@@ -619,7 +625,6 @@ class AppTest(unittest.TestCase):
         with app.database() as db:
             self.assertEqual(db.execute("SELECT status FROM expenses WHERE id=1").fetchone()[0], 'Aprovada')
         self.assertEqual(self.balances(), (80000, 80000))
-
     def test_rejection_after_first_approval_releases_reserve(self):
         self.credit(cents='2000')
         self.assertEqual(self.submit('1200')[0], 303)
@@ -630,7 +635,6 @@ class AppTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT status FROM expenses WHERE id=1").fetchone()[0], 'Reprovada')
             self.assertEqual(db.execute('SELECT COUNT(*) FROM expense_approvals').fetchone()[0], 0)
         self.assertEqual(self.balances(), (200000, 200000))
-
     def test_access_log_records_receipt_wallet_and_csv(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
@@ -649,7 +653,6 @@ class AppTest(unittest.TestCase):
             (1, 'csv_export', 'closing_csv', None),
             (2, 'receipt_view', 'expense', 1),
         ])
-
     def test_stronger_password_policy(self):
         path = '/account/password'
         base = {'csrf': self.admin.csrf, 'current_password': 'test-password'}
@@ -661,7 +664,6 @@ class AppTest(unittest.TestCase):
         self.assertEqual(self.admin.request(path, strong)[0], 200)
         client = Client(self.server)
         self.assertEqual(client.login_status('fin@test.local', 'Senha-Forte-2026!'), 303)
-
     def test_cli_password_validation_rejects_weak_passwords(self):
         with (
             patch.object(sys, 'argv', ['app.py', 'change-password', 'fin@test.local']),
@@ -671,7 +673,62 @@ class AppTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 app.main()
         self.assertEqual(Client(self.server).login_status('fin@test.local', 'test-password'), 303)
-
+    def test_multipart_accepts_extra_fields_up_to_new_limit(self):
+        self.credit()
+        extra = {f'extra{i}': 'x' for i in range(6)}
+        self.assertEqual(self.submit(**extra)[0], 303)
+    def test_unexpected_database_error_returns_500_page(self):
+        with app.database() as db:
+            db.execute('PRAGMA foreign_keys=OFF')
+            db.execute('DROP TABLE users')
+        status, body, _ = self.admin.request('/login', {'login_csrf': 'x', 'email': 'a@b.c', 'password': 'x'})
+        self.assertEqual(status, 500)
+        self.assertIn(b'Erro interno', body)
+    def test_foreign_host_is_rejected(self):
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
+        try:
+            connection.request('GET', '/', headers={'Host': 'exemplo.com'})
+            self.assertEqual(connection.getresponse().status, 421)
+        finally:
+            connection.close()
+    def test_allowed_origins_accept_only_the_configured_host(self):
+        self.assertEqual(app.allowed_origins('127.0.0.1', 8765), {
+            '127.0.0.1:8765': 'http://127.0.0.1:8765',
+            'localhost:8765': 'http://localhost:8765',
+        })
+        self.assertEqual(app.allowed_origins('192.168.0.10', 8765), {
+            '192.168.0.10:8765': 'http://192.168.0.10:8765',
+        })
+        origins = app.allowed_origins(app.ALL_INTERFACES, 8765)
+        self.assertIn('127.0.0.1:8765', origins)
+        self.assertIn('localhost:8765', origins)
+        self.assertNotIn('0.0.0.0:8765', origins)
+    def test_local_addresses_returns_only_non_loopback(self):
+        for address in app.local_addresses():
+            self.assertFalse(address.startswith('127.'))
+            socket.inet_aton(address)
+    def test_serve_rejects_invalid_host(self):
+        with (patch.object(sys, 'argv', ['app.py', 'serve', '--host', 'invalido']),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+              self.assertRaises(SystemExit)):
+            app.main()
+    def test_health_endpoint_was_removed(self):
+        self.assertEqual(self.admin.request('/health')[0], 404)
+    def test_access_log_page_is_admin_only_and_records_access(self):
+        self.credit()
+        self.assertEqual(self.submit()[0], 303)
+        self.assertEqual(self.employee.request('/attachment/1')[0], 200)
+        self.assertEqual(self.employee.request('/admin/access-log')[0], 403)
+        status, body, _ = self.admin.request('/admin/access-log')
+        self.assertEqual(status, 200)
+        self.assertIn(b'Download de comprovante', body)
+        self.assertIn(b'Colaborador', body)
+        self.assertEqual(self.admin.request('/wallets/2')[0], 200)
+        _, body, _ = self.admin.request('/admin/access-log')
+        self.assertIn(b'Abertura de carteira', body)
+        self.assertEqual(self.admin.request('/expenses.csv')[0], 200)
+        _, body, _ = self.admin.request('/admin/access-log')
+        self.assertIn('Exportação de CSV'.encode(), body)
 
 class PasswordPolicyTest(unittest.TestCase):
     def test_common_password_list_has_entries(self):
@@ -684,7 +741,6 @@ class PasswordPolicyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             app.validate_password('senha12345678')
         app.validate_password('Senha-Forte-2026!')
-
 
 class ReceiptPrefixTest(unittest.TestCase):
     def test_pdf_with_leading_whitespace_and_bom(self):
@@ -700,7 +756,6 @@ class ReceiptPrefixTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             prepare_receipt(b'%PDF-1.4\nsem fim')
-
 
 class ReportingValidationTest(unittest.TestCase):
     def test_closing_rows_accepts_iso_variants(self):
@@ -723,7 +778,6 @@ class ReportingValidationTest(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             operational_date('não é data')
-
 
 class MfaTest(unittest.TestCase):
     """Fluxo de verificação em duas etapas (TOTP) para administradores."""
@@ -928,6 +982,31 @@ class MfaTest(unittest.TestCase):
         ):
             with self.assertRaises(SystemExit):
                 app.main()
+
+
+if __name__ == '__main__':
+    unittest.main()
+
+class PdfStructureTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+
+    def write_pdf(self, name, with_js=False):
+        writer = PdfWriter()
+        writer.add_blank_page(612, 792)
+        if with_js:
+            writer._root_object[NameObject('/JS')] = TextStringObject('(app.alert(1))')
+        path = Path(self.folder.name) / name
+        with path.open('wb') as handle:
+            writer.write(handle)
+        return path
+
+    def test_pdf_with_orphan_js_is_rejected(self):
+        self.assertFalse(check_pdf_structure(self.write_pdf('js.pdf', with_js=True)))
+
+    def test_pdf_without_js_is_accepted(self):
+        self.assertTrue(check_pdf_structure(self.write_pdf('clean.pdf')))
 
 
 if __name__ == '__main__':

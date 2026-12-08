@@ -78,8 +78,13 @@ CREATE TABLE IF NOT EXISTS expenses(id INTEGER PRIMARY KEY, user_id INTEGER NOT 
  category TEXT NOT NULL, cents INTEGER NOT NULL CHECK(cents>0), day TEXT NOT NULL,
  description TEXT NOT NULL, attachment BLOB NOT NULL, mime TEXT NOT NULL, digest TEXT NOT NULL,
  status TEXT NOT NULL DEFAULT 'Pendente' CHECK(status IN ('Pendente','Aprovada','Reprovada')),
+ triaged INTEGER NOT NULL DEFAULT 0 CHECK(triaged IN (0,1)),
  reviewer INTEGER REFERENCES users, reason TEXT, reviewed_at TEXT, request_key TEXT NOT NULL,
  UNIQUE(user_id, request_key));
+CREATE TABLE IF NOT EXISTS expense_edits(id INTEGER PRIMARY KEY, expense_id INTEGER NOT NULL REFERENCES expenses,
+ actor INTEGER NOT NULL REFERENCES users, old_cents INTEGER NOT NULL, new_cents INTEGER NOT NULL,
+ old_category TEXT NOT NULL, new_category TEXT NOT NULL,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users,
  actor INTEGER NOT NULL REFERENCES users, cents INTEGER NOT NULL CHECK(cents<>0),
  expense INTEGER UNIQUE REFERENCES expenses, note TEXT NOT NULL, request_key TEXT UNIQUE,
@@ -115,6 +120,8 @@ CREATE INDEX IF NOT EXISTS ledger_date ON ledger(created_at);
 CREATE TRIGGER IF NOT EXISTS ledger_no_update BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE TRIGGER IF NOT EXISTS ledger_no_delete BEFORE DELETE ON ledger BEGIN SELECT RAISE(ABORT,'immutable'); END;
 CREATE INDEX IF NOT EXISTS access_log_created ON access_log(created_at);
+CREATE TRIGGER IF NOT EXISTS expense_edits_no_update BEFORE UPDATE ON expense_edits BEGIN SELECT RAISE(ABORT,'immutable'); END;
+CREATE TRIGGER IF NOT EXISTS expense_edits_no_delete BEFORE DELETE ON expense_edits BEGIN SELECT RAISE(ABORT,'immutable'); END;
 '''
 
 @contextlib.contextmanager
@@ -125,6 +132,7 @@ def database():
     connection.execute('PRAGMA journal_mode=WAL')
     try:
         with connection:
+            ensure_schema_columns(connection)
             yield connection
     finally:
         connection.close()
@@ -139,6 +147,20 @@ def ensure_mfa_columns(db):
     if 'mfa_last_counter' not in columns:
         db.execute('ALTER TABLE users ADD COLUMN mfa_last_counter INTEGER')
 
+
+def ensure_schema_columns(db):
+    # Bancos criados antes da coluna `triaged` (I2) ganham a coluna na
+    # primeira conexão; bancos novos já a têm no SCHEMA. Sem linhas no
+    # PRAGMA, a tabela ainda não existe — o SCHEMA a cria depois.
+    columns = {row[1] for row in db.execute('PRAGMA table_info(expenses)')}
+    if not columns or 'triaged' in columns:
+        return
+    try:
+        db.execute('ALTER TABLE expenses ADD COLUMN triaged INTEGER NOT NULL DEFAULT 0 CHECK(triaged IN (0,1))')
+    except sqlite3.OperationalError:
+        # Corrida com outra thread na primeira inicialização: a coluna já existe.
+        if 'triaged' not in {row[1] for row in db.execute('PRAGMA table_info(expenses)')}:
+            raise
 
 def password_hash(password, salt=None):
     salt = salt or secrets.token_hex(16)
@@ -256,6 +278,10 @@ class Conflict(FormError):
     pass
 
 
+class NotFoundError(FormError):
+    pass
+
+
 def original_expense_id(fields):
     value = fields.get('original', '')
     if not value:
@@ -289,7 +315,7 @@ PAGE_SIZE = 20
 def expense_rows(db, user, filters=None, *, item=None, limit=PAGE_SIZE + 1, offset=0, pending_first=True):
     filters = filters or {}
     return db.execute('''
-        SELECT e.id,e.user_id,e.category,e.cents,e.day,e.status,e.description,e.reason,u.name,e.mime,
+        SELECT e.id,e.user_id,e.category,e.cents,e.day,e.status,e.triaged,e.description,e.reason,u.name,e.mime,
                origin.original_id, correction.replacement_id,
                er.adjustment_id,er.reason AS reversal_reason,
                reverser.name AS reversed_by,adjustment.created_at AS reversed_at,
@@ -467,6 +493,21 @@ def validate_category_fields(category, fields):
     return '', None, ''
 
 
+def resolve_category_fields(row, new_category, fields):
+    # I3: devolve (plate, odometer, site) da edição inline — valida os dados
+    # extras quando informados e limpa quando a nova categoria não os usa.
+    # Trocar para Combustível/Compra de material sem os dados extras deixa
+    # esses campos vazios (o detalhe só mostra o que existe); o formulário
+    # continua sendo o caminho para preenchê-los.
+    if new_category == 'Combustível' and (fields.get('plate') or fields.get('odometer')):
+        return validate_category_fields('Combustível', fields)
+    if new_category == 'Compra de material' and fields.get('site'):
+        return validate_category_fields('Compra de material', fields)
+    if new_category not in ('Combustível', 'Compra de material'):
+        return '', None, ''
+    return row['plate'], row['odometer'], row['site']
+
+
 def ledger_rows(db, user_id, offset=0):
     return db.execute('''
         SELECT l.*,r.adjustment_id,er.expense_id AS expense_reversal FROM ledger l
@@ -512,6 +553,10 @@ def operation_notice(result):
         'first_approved': 'Primeira aprovação registrada. Aguardando segundo aprovador.',
         'rejected': 'Despesa reprovada e saldo liberado.',
         'reversed': 'Estorno registrado no extrato.',
+        'triaged': 'Despesa movida para Em análise.',
+        'untriaged': 'Despesa movida para Recebidas.',
+        'edited': 'Despesa atualizada.',
+        'unchanged': 'Nenhuma mudança para salvar.',
     }
     return (f'<p class="success" role="status" id="operacao-registrada" tabindex="-1" data-toast="success">{messages[result]}</p>'
             if result in messages else '')
@@ -539,6 +584,36 @@ def duplicate_notice(row, user):
              if row['duplicate_id'] else '.')
     return (f'<p class="notice">Comprovante idêntico em outra despesa{other} '
             'Confira antes de aprovar.</p>')
+
+
+def first_approval_note(row):
+    if row['status'] == 'Pendente' and row['first_approver']:
+        day = display_date(operational_date(row['first_approved_at']).isoformat())
+        return (f'<p class="notice">Primeira aprovação registrada por {escape(row["first_approver"])} em {day}. '
+                'Aguardando segundo aprovador.</p>')
+    return ''
+
+
+def last_edit_note(last_edit):
+    if not last_edit:
+        return ''
+    day = display_date(operational_date(last_edit['created_at']).isoformat())
+    changes = [f'valor {money(last_edit["old_cents"])} → {money(last_edit["new_cents"])}']
+    if last_edit['old_category'] != last_edit['new_category']:
+        changes.append(f'categoria {escape(last_edit["old_category"])} → {escape(last_edit["new_category"])}')
+    return (f'<p class="expense-meta">Última edição por {escape(last_edit["actor_name"])} em {day}: '
+            f'{", ".join(changes)}.</p>')
+
+
+def inline_edit_attrs(row, user):
+    # Edição inline (I3): só o financeiro, só despesas pendentes.
+    if user['admin'] and expense_status(row) == 'Pendente':
+        return (f' data-inline-edit="amount" data-expense-id="{row["id"]}" data-cents="{row["cents"]}"'
+                ' tabindex="0" title="Duplo clique para editar o valor"',
+                f' data-inline-edit="category" data-expense-id="{row["id"]}"'
+                f' data-category="{escape(row["category"])}" data-categories="{",".join(CATEGORIES)}"'
+                ' tabindex="0" title="Duplo clique para editar a categoria"')
+    return '', ''
 
 
 class App(BaseHTTPRequestHandler):
@@ -693,7 +768,7 @@ class App(BaseHTTPRequestHandler):
                 if not user or not user['admin']:
                     return self.page('Acesso recusado', '<a href="/">Voltar</a>', user, 403)
                 if path == '/review':
-                    return self.review_queue(db, user, location.query)
+                    return self.review_board(db, user, location.query)
                 if review:
                     return self.review_page(db, user, int(review[1]), review[2],
                                             return_to=expense_return_from_query(location.query, user))
@@ -1015,13 +1090,16 @@ class App(BaseHTTPRequestHandler):
             waiting = '<small class="warning-text">Comprovante em verificação</small>' if not row['checked'] else ''
             href = escape(with_expense_return(f'/expenses/{row["id"]}', return_to))
             peek = escape(with_expense_return(f'/expenses/{row["id"]}/preview', return_to))
+            value_attrs, category_attrs = inline_edit_attrs(row, user)
+            category = (f'<span{category_attrs}>{escape(row["category"])}</span>'
+                        if category_attrs else escape(row['category']))
             items.append(f'''<tr role="row" data-status="{expense_status(row)}" data-search="{search_text(row['description'], row['id'], row['name'], row['category'])}"><th scope="row" role="rowheader"><a href="{href}">{escape(row['description'])}</a>
-<div class="entry-tools"><small>#{row['id']} · {escape(row['category'])}</small>
+<div class="entry-tools"><small>#{row['id']} · {category}</small>
 <button class="peek-button" type="button" data-peek="{peek}" data-peek-full="{href}" hidden aria-haspopup="dialog"
 aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">↗</span></button></div></th>{author}
 <td role="cell"><span class="mobile-label" aria-hidden="true">Data</span>{display_date(row['day'])}</td>
 <td role="cell">{status_badge(approval_display(row))}{waiting}</td>
-<td role="cell" class="numeric"><span class="mobile-label" aria-hidden="true">Valor</span>{money(row['cents'])}</td></tr>''')
+<td role="cell" class="numeric"{value_attrs}><span class="mobile-label" aria-hidden="true">Valor</span>{money(row['cents'])}</td></tr>''')
         filter_attr = ' data-filter-list="expenses"' if filterable else ''
         return f'''<div class="table-scroll" role="region" aria-label="Lançamentos de despesas" tabindex="0"{filter_attr}>
 <table class="responsive-table" role="table"><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Despesa</th>{people}
@@ -1033,8 +1111,13 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
         if not row:
             return self.page('Despesa indisponível', '<a href="/expenses">Voltar às despesas</a>', user, 404)
         return_to = expense_return_from_query(query, user)
+        last_edit = db.execute('''
+            SELECT e.*, u.name AS actor_name FROM expense_edits e JOIN users u ON u.id=e.actor
+            WHERE e.expense_id=? ORDER BY e.id DESC LIMIT 1
+        ''', (expense_id,)).fetchone()
         content = (f'<a class="back-link" href="{escape(return_to)}">← Despesas</a>'
-                   + self.notice_for_request(db, user, query) + self.expense_card(row, user, return_to))
+                   + self.notice_for_request(db, user, query)
+                   + self.expense_card(row, user, return_to, last_edit=last_edit))
         return self.page(f'Despesa #{expense_id}', content, user)
 
     def expense_preview(self, db, user, expense_id, query):
@@ -1108,7 +1191,7 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
         content = f'<ul class="history">{"".join(items)}</ul>' if items else '<p class="empty">Nenhuma movimentação.</p>'
         return content, len(rows)>PAGE_SIZE
 
-    def expense_card(self, row, user, return_to):
+    def expense_card(self, row, user, return_to, last_edit=None):
         action = ''
         if user['admin'] and row['status'] == 'Pendente':
             review_path = f'/review/{row["id"]}'
@@ -1128,11 +1211,7 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                 links.append(f'<p><a href="{href}">{label} #{row[column]}</a></p>')
         lineage = f'<div class="expense-lineage">{"".join(links)}</div>' if links else ''
         duplicate = duplicate_notice(row, user)
-        first_approval = ''
-        if row['status'] == 'Pendente' and row['first_approver']:
-            day = display_date(operational_date(row['first_approved_at']).isoformat())
-            first_approval = (f'<p class="notice">Primeira aprovação registrada por {escape(row["first_approver"])} em {day}. '
-                              'Aguardando segundo aprovador.</p>')
+        first_approval = first_approval_note(row)
         reason = f'<p class="notice">Justificativa: {escape(row["reason"])}</p>' if row['reason'] else ''
         if row['reversal_reason']:
             reason += f'<p class="notice">Motivo do estorno: {escape(row["reversal_reason"])}</p>'
@@ -1144,91 +1223,14 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
             day = display_date(operational_date(row['reversed_at']).isoformat())
             audit += f'<p class="expense-meta">Estorno registrado por {escape(row["reversed_by"])} em {day}.</p>'
         author = f'{escape(row["name"])} · ' if user['admin'] else ''
+        audit += last_edit_note(last_edit)
+        value_attrs, category_attrs = inline_edit_attrs(row, user)
         return f'''<article class="card expense"><div class="expense-top"><div>
 {status_badge(approval_display(row))}
-<h3>{escape(row['category'])}</h3><p class="expense-meta">{author}{display_date(row['day'])}</p></div>
-<div class="expense-amount">{money(row['cents'])}</div></div>
+<h3{category_attrs}>{escape(row['category'])}</h3><p class="expense-meta">{author}{display_date(row['day'])}</p></div>
+<div class="expense-amount"{value_attrs}>{money(row['cents'])}</div></div>
 <p class="expense-description">{escape(row['description'])}</p>{expense_extra_details(row)}{audit}{reason}{first_approval}{lineage}
 {receipt_link(row, user['admin'])}{duplicate}{action}</article>'''
-
-    def review_card(self, row, user):
-        status = expense_status(row)
-        detail = escape(with_expense_return(f'/expenses/{row["id"]}', '/review'))
-        actions = f'<a class="button secondary" href="{detail}">Ver detalhe</a>'
-        if status == 'Pendente':
-            if row['checked']:
-                approve = escape(with_expense_return(f'/review/{row["id"]}/approve', '/review'))
-                reject = escape(with_expense_return(f'/review/{row["id"]}/reject', '/review'))
-                actions += (f'<a class="button" href="{approve}">Aprovar</a>'
-                            f'<a class="button secondary" href="{reject}">Reprovar</a>')
-            else:
-                actions += '<span class="kanban-note">Comprovante em verificação</span>'
-        duplicate = ('<p class="kanban-warning">Comprovante idêntico em outra despesa.</p>'
-                     if row['duplicate'] else '')
-        return f'''<article class="kanban-card" data-status="{status}" data-search="{search_text(row['description'], row['id'], row['name'], row['category'])}">
-<div class="kanban-card-head">{status_badge(status)}<span>#{row['id']}</span></div>
-<h3>{escape(row['description'])}</h3>
-<p class="kanban-meta">{escape(row['name'])} · {escape(row['category'])} · {display_date(row['day'])}</p>
-<p class="kanban-value">{money(row['cents'])}</p>{duplicate}
-<div class="kanban-actions">{actions}</div></article>'''
-
-    def review_queue(self, db, user, query=''):
-        try:
-            params = parse_qs(query, max_num_fields=12)
-            search = params.get('q', [''])[0][:100].strip()
-        except ValueError:
-            search = ''
-        filters = {'status': 'Pendente'}
-        if search:
-            filters['q'] = search
-        pending = list(expense_rows(db, user, filters, limit=100))
-        received = [row for row in pending if not row['checked']]
-        analyzing = [row for row in pending if row['checked']]
-        decided = []
-        seen = set()
-        for state in ('Aprovada', 'Reprovada', 'Estornada'):
-            for row in expense_rows(db, user, {'status': state}, limit=20):
-                if row['id'] not in seen:
-                    seen.add(row['id'])
-                    decided.append(row)
-        today = dt.datetime.now(SAO_PAULO).date()
-        month_start = today.replace(day=1).isoformat()
-        decided = [row for row in decided
-                   if operational_date(row['reviewed_at'] or row['reversed_at']
-                                       or (row['day'] + ' 00:00:00')).isoformat() >= month_start]
-        decided.sort(key=lambda row: row['reviewed_at'] or row['reversed_at'] or row['day'], reverse=True)
-        decided = decided[:20]
-        if search:
-            needle = search_text(search)
-            decided = [row for row in decided
-                       if needle in search_text(row['description'], row['id'], row['name'], row['category'])]
-        duplicates = sum(1 for row in pending if row['duplicate'])
-        banner = ''
-        if duplicates:
-            banner = ('<p class="notice" role="alert">Comprovante idêntico em outra despesa — '
-                      f'{duplicates} {"despesa" if duplicates == 1 else "despesas"} '
-                      'na fila usam o mesmo arquivo de outra despesa. Confira antes de aprovar.</p>')
-        columns = ''
-        for key, title, rows, empty in (
-                ('received', 'Recebidas', received, 'Nenhuma despesa recebida aguardando verificação.'),
-                ('analyzing', 'Em análise', analyzing, 'Nenhuma despesa com comprovante verificado.'),
-                ('decided', 'Decididas', decided, 'Nenhuma decisão neste mês.')):
-            cards = ''.join(self.review_card(row, user) for row in rows)
-            if not cards:
-                cards = f'<p class="kanban-empty">{empty}</p>'
-            columns += f'''<section class="kanban-column" data-column="{key}">
-<div class="kanban-head"><h2>{title}</h2><span class="kanban-count">{len(rows)}</span></div>
-<div class="kanban-cards">{cards}</div></section>'''
-        search_form = f'''<form class="search-bar" method="get" action="/review">
-<label>Buscar na fila<input type="search" name="q" value="{escape(search)}" placeholder="Descrição, número ou colaborador" maxlength="100" data-instant-search data-filter-for="review"></label>
-<button class="button">Buscar</button>{'<a href="/review">Limpar</a>' if search else ''}</form>'''
-        notice = self.notice_for_request(db, user, query)
-        content = f'''{notice}{banner}{search_form}
-<p class="filter-count" data-filter-count="review" hidden></p>
-<div class="kanban" data-filter-list="review">{columns}</div>
-<p class="filter-empty" data-filter-empty="review" hidden>Nenhuma despesa corresponde à busca.
-<button type="button" data-filter-clear="review">Limpar filtros</button></p>'''
-        return self.page('Revisão', content, user)
 
     def review_page(self, db, user, expense_id, decision, error=None, reason='', *, return_to='/expenses'):
         row = expense_rows(db, user, item=expense_id, limit=1).fetchone()
@@ -1278,6 +1280,73 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
         receipt = f'<aside class="card review-receipt"><h2>Comprovante</h2>{preview}{receipt_link(row, True)}</aside>'
         back = with_expense_return(f'/expenses/{expense_id}', return_to)
         return self.page(title, f'<div class="review-grid">{receipt}{self.confirmation_card(details, back)}</div>', user, status)
+
+    def review_board(self, db, user, query=''):
+        # Kanban da Revisão (I2): Recebidas (pendente, sem triagem), Em análise
+        # (pendente, triada) e Decididas no mês. Sem JS, as colunas são listas
+        # com os controles existentes (detalhe, Aprovar/Reprovar e o menu
+        # "Mover para…" de cada cartão, que envia o mesmo POST da triagem).
+        start = dt.datetime.now(SAO_PAULO).date().replace(day=1).isoformat()
+        pending = [row for row in expense_rows(db, user, limit=500) if row['status'] == 'Pendente']
+        received = [row for row in pending if not row['triaged']]
+        analysis = [row for row in pending if row['triaged']]
+        decided = []
+        for state in ('Aprovada', 'Reprovada', 'Estornada'):
+            for row in expense_rows(db, user, {'status': state}, limit=100):
+                stamp = row['reversed_at'] if state == 'Estornada' else row['reviewed_at']
+                if stamp and operational_date(stamp).isoformat() >= start:
+                    decided.append(row)
+        decided.sort(key=lambda row: row['reviewed_at'] or row['reversed_at'] or '', reverse=True)
+        duplicates = [row for row in pending if row['duplicate']]
+        notice = ''
+        if duplicates:
+            ids = ', '.join(f'#{row["id"]}' for row in duplicates)
+            notice = (f'<p class="notice" role="alert">Comprovante idêntico em outra despesa: {ids} — '
+                      'o mesmo arquivo já foi usado em outra despesa. Confira antes de aprovar.</p>')
+        sections = []
+        for key, label, rows in (('received', 'Recebidas', received),
+                                 ('analysis', 'Em análise', analysis),
+                                 ('decided', 'Decididas no mês', decided)):
+            cards = ''.join(self.review_card(row, key, user) for row in rows)
+            empty = '<p class="empty">Nenhuma despesa aqui.</p>' if not rows else ''
+            hint = ('<p class="kanban-hint">Solte aqui para decidir — abre o detalhe da despesa.</p>'
+                    if key == 'decided' else '')
+            sections.append(f'''<section class="kanban-column" data-column="{key}">
+<h2>{label} <span class="kanban-count">{len(rows)}</span></h2>
+<ul class="kanban-list" data-kanban-list="{key}">{cards}</ul>{hint}{empty}</section>''')
+        search_form = '''<form class="search-bar" method="get" action="/review">
+<label>Buscar na fila<input type="search" name="q" placeholder="Descrição, número ou colaborador" maxlength="100" data-instant-search data-filter-for="review"></label>
+<button class="button">Buscar</button></form>'''
+        content = (self.notice_for_request(db, user, query) + notice + search_form +
+                   '<p class="filter-count" data-filter-count="review" hidden></p>'
+                   f'<div class="kanban" data-kanban data-filter-list="review">{"".join(sections)}</div>'
+                   '<p class="filter-empty" data-filter-empty="review" hidden>Nenhuma despesa corresponde à busca. '
+                   '<button type="button" data-filter-clear="review">Limpar filtros</button></p>'
+                   '<p class="kanban-help">Arraste um cartão entre as colunas, use as setas ← → com o cartão '
+                   'focado, ou o menu “Mover para…” de cada cartão. Sem JavaScript, os botões do menu e os '
+                   'links de decisão continuam funcionando.</p>')
+        return self.page('Revisão', content, user)
+
+    def review_card(self, row, column, user):
+        href = escape(f'/expenses/{row["id"]}')
+        state = expense_status(row)
+        receipt = 'Comprovante em verificação' if not row['checked'] else 'Comprovante verificado'
+        duplicate = (' <span class="kanban-duplicate">Comprovante duplicado</span>' if row['duplicate'] else '')
+        move = ''
+        handle = ''
+        if column != 'decided':
+            handle = '<span class="kanban-handle" aria-hidden="true" title="Arrastar para outra coluna">⠿</span>'
+            move = f'''<details class="kanban-move"><summary>Mover para…</summary>
+<div class="kanban-move-options">{self.form(f'/review/{row["id"]}/triage', user,
+    '<button class="button secondary" type="submit" name="target" value="received">Recebidas</button>'
+    '<button class="button secondary" type="submit" name="target" value="analysis">Em análise</button>')}
+<a class="button secondary" href="{href}">Decidir (abrir detalhe)</a></div></details>'''
+        return f'''<li class="kanban-card" data-kanban-card data-expense-id="{row["id"]}" data-column="{column}" data-search="{search_text(row['description'], row['id'], row['name'], row['category'])}" tabindex="0">
+{handle}<div class="kanban-card-body"><a href="{href}">#{row["id"]} · {escape(row["name"])}</a>
+<p>{escape(row["description"])}</p>
+<p>{escape(row["category"])} · {display_date(row["day"])}</p>
+<strong>{money(row["cents"])}</strong> {status_badge(state)}{duplicate}
+<p class="kanban-receipt">{receipt}</p></div>{move}</li>'''
 
     def credit_page(self, db, user, fields, error=None, editing=False):
         employee = db.execute('SELECT id,name FROM users WHERE id=? AND admin=0', (int(fields['employee']),)).fetchone()
@@ -1456,14 +1525,22 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
         fields = {}
         path = self.path
         review = re.fullmatch(r'/review/([0-9]{1,18})/(approve|reject|reverse)', path)
+        triage = re.fullmatch(r'/review/([0-9]{1,18})/triage', path)
+        edit = re.fullmatch(r'/expenses/([0-9]{1,18})/edit', path)
         reversal = re.fullmatch(r'/reversal/([0-9]{1,18})', path)
+        # Os endpoints de I2/I3 respondem JSON quando o cliente pede
+        # (fetch do kanban/edição inline); o envio por formulário segue o
+        # fluxo normal de redirecionamento com aviso.
+        json_response = bool(triage or edit) and 'application/json' in self.headers.get('Accept', '')
         try:
             expected_origin = self.server.origins.get(self.headers.get('Host'))
             origin = self.headers.get('Origin')
             if expected_origin is None or origin not in (None, 'null', expected_origin) or self.headers.get('Sec-Fetch-Site') == 'cross-site':
                 log.warning('Origem recusada: host=%s origin=%s sec_fetch_site=%s', self.headers.get('Host'), origin, self.headers.get('Sec-Fetch-Site'))
+                if json_response:
+                    return self.serve(403, json.dumps({'status': 'error', 'error': 'Origem recusada.'}, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
                 return self.page('Acesso recusado', '<p>Reabra a página do aplicativo no navegador e tente novamente.</p><a href="/">Voltar</a>', status=403)
-            write_endpoint = path in ('/expense', '/credit', '/credit/confirm', '/credit/edit') or bool(review or reversal)
+            write_endpoint = path in ('/expense', '/credit', '/credit/confirm', '/credit/edit') or bool(review or triage or edit or reversal)
             if write_endpoint:
                 write_lock = getattr(self.server, 'write_lock', None)
                 if write_lock is not None:
@@ -1475,13 +1552,17 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                         attempts[key] = [t for t in attempts[key] if now - t < 60]
                         if len(attempts[key]) > 30:
                             log.warning('Rate limite excedido para escrita: ip=%s', key)
+                            if json_response:
+                                return self.serve(429, json.dumps({'status': 'error', 'error': 'Muitas tentativas. Aguarde um momento e tente novamente.'}, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
                             return self.page('Muitas tentativas', '<p>Aguarde um momento e tente novamente.</p><a href="/">Voltar</a>', status=429)
             with database() as db:
                 user = self.session(db)
-                finance_action = review or reversal or path in ('/credit', '/credit/confirm', '/credit/edit')
+                finance_action = triage or edit or review or reversal or path in ('/credit', '/credit/confirm', '/credit/edit')
                 if not finance_action and path not in ('/login', '/login/mfa', '/logout', '/expense', '/account/password', '/account/mfa/setup'):
                     return self.page('Página indisponível','<a href="/">Voltar</a>',user,404)
                 if path not in ('/login', '/login/mfa') and not user:
+                    if json_response:
+                        return self.serve(401, json.dumps({'status': 'error', 'error': 'Sessão expirada.'}, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
                     return self.page('Sessão expirada','<a href="/">Entrar</a>',status=401)
                 fields = self.read_form()
                 if path in ('/login', '/login/mfa'):
@@ -1494,6 +1575,8 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                     return self.verify_mfa(db, fields)
                 csrf = fields.get('csrf', '')
                 if not isinstance(csrf, str) or not hmac.compare_digest(csrf.encode(), user['csrf'].encode()):
+                    if json_response:
+                        return self.serve(403, json.dumps({'status': 'error', 'error': 'Acesso recusado.'}, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
                     return self.page('Acesso recusado','<a href="/">Voltar</a>',user,403)
                 if path == '/logout':
                     db.execute('DELETE FROM sessions WHERE token=?', (user['token'],))
@@ -1507,6 +1590,8 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                         return self.page('Acesso recusado', '<a href="/">Voltar</a>', user, 403)
                     return self.confirm_mfa_setup(db, user, fields)
                 if bool(user['admin']) != bool(finance_action):
+                    if json_response:
+                        return self.serve(403, json.dumps({'status': 'error', 'error': 'Acesso recusado.'}, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
                     return self.page('Acesso recusado','<a href="/">Voltar</a>',user,403)
                 original_id = None
                 return_to = expense_return_url(fields.get('return_to', ''), user) if review else '/expenses'
@@ -1528,8 +1613,20 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                     db.execute('BEGIN IMMEDIATE')
                     if not self.session(db):
                         db.rollback()
+                        if json_response:
+                            return self.serve(401, json.dumps({'status': 'error', 'error': 'Sessão expirada.'}, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
                         return self.page('Sessão expirada', '<a href="/">Entrar novamente</a>', status=401)
-                    if path == '/credit':
+                    if triage:
+                        outcome = self.triage_expense(db, user, int(triage[1]), fields)
+                        if json_response:
+                            return self.serve(200, json.dumps(outcome, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+                        result = 'triaged' if outcome['changed'] and outcome['triaged'] else ('untriaged' if outcome['changed'] else 'unchanged')
+                    elif edit:
+                        outcome = self.edit_expense(db, user, int(edit[1]), fields)
+                        if json_response:
+                            return self.serve(200, json.dumps(outcome, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+                        result = 'edited' if outcome['changed'] else 'unchanged'
+                    elif path == '/credit':
                         self.credit(db, user, fields)
                         result = 'credited'
                     elif path == '/expense':
@@ -1553,7 +1650,17 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                     ''', (user['token'], notice_token, result))
                 except FormError as exc:
                     db.rollback()
-                    status = 409 if isinstance(exc, Conflict) else 400
+                    status = 404 if isinstance(exc, NotFoundError) else (409 if isinstance(exc, Conflict) else 400)
+                    if json_response:
+                        return self.serve(status, json.dumps({'status': 'error', 'error': str(exc)}, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+                    if triage:
+                        if isinstance(exc, NotFoundError):
+                            return self.page('Despesa indisponível', '<a href="/review">Voltar à revisão</a>', user, 404)
+                        return self.page('Não foi possível concluir', f'<p class="notice">{escape(exc)}</p><a href="/review">Voltar à revisão</a>', user, status)
+                    if edit:
+                        if isinstance(exc, NotFoundError):
+                            return self.page('Despesa indisponível', '<a href="/expenses">Voltar às despesas</a>', user, 404)
+                        return self.page('Não foi possível concluir', f'<p class="notice">{escape(exc)}</p><a href="/expenses">Voltar às despesas</a>', user, status)
                     if path == '/expense':
                         original = expense_rows(db, user, item=original_id, limit=1).fetchone() if original_id else None
                         if original_id and (not original or expense_status(original) not in CORRECTABLE_STATES):
@@ -1578,12 +1685,18 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
                 target = f'/expenses/{expense_id}'
             elif review:
                 target = return_to
+            elif triage:
+                target = '/review'
+            elif edit:
+                target = f'/expenses/{edit[1]}'
             else:
                 target = '/expenses'
             separator = '&' if '?' in target else '?'
             return self.redirect(f'{target}{separator}notice={notice_token}#operacao-registrada')
         except (ValueError, KeyError, TypeError, OverflowError) as exc:
             message = str(exc) if type(exc) is ValueError and str(exc).endswith('.') else 'Confira os dados e tente novamente.'
+            if json_response:
+                return self.serve(400, json.dumps({'status': 'error', 'error': message}, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
             return self.page('Não foi possível concluir', f'<p class="notice">{escape(message)}</p><a href="/">Voltar</a>', user, 400)
         except sqlite3.OperationalError as exc:
             if 'locked' in str(exc) or 'busy' in str(exc):
@@ -1892,12 +2005,65 @@ aria-label="Prévia da despesa #{row['id']}">Prévia <span aria-hidden="true">�
             raise Conflict('O comprovante deve ser verificado antes da aprovação.')
         if decision == 'approve' and record_first_approval(db, user, expense):
             return 'first_approval'
-        db.execute('UPDATE expenses SET status=?,reviewer=?,reason=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?', (status,user['id'],reason if decision=='reject' else None, expense['id']))
+        db.execute('UPDATE expenses SET status=?,triaged=0,reviewer=?,reason=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?', (status,user['id'],reason if decision=='reject' else None, expense['id']))
         if decision=='approve':
             db.execute('INSERT INTO ledger(user_id,actor,cents,expense,note) VALUES(?,?,?,?,?)', (expense['user_id'],user['id'],-expense['cents'],expense['id'],f"Despesa #{expense['id']} · {expense['category']}"))
         if decision == 'reject':
             db.execute('DELETE FROM expense_approvals WHERE expense_id=?', (expense_id,))
         return 'approved' if decision == 'approve' else 'rejected'
+
+    def triage_expense(self, db, user, expense_id, fields):
+        # I2: marca a despesa como Em análise (ou devolve para Recebidas).
+        # Não decide nada — a decisão continua no fluxo de aprovar/reprovar.
+        expense = db.execute('SELECT id,status,triaged FROM expenses WHERE id=?', (expense_id,)).fetchone()
+        if not expense:
+            raise NotFoundError('Despesa indisponível.')
+        target = fields.get('target', '')
+        if target not in ('received', 'analysis'):
+            raise FormError('Informe a coluna de destino (Recebidas ou Em análise).')
+        if expense['status'] != 'Pendente':
+            raise Conflict('Somente despesas pendentes podem ser movidas na revisão.')
+        triaged = 1 if target == 'analysis' else 0
+        if expense['triaged'] == triaged:
+            return {'status': 'ok', 'expense_id': expense_id, 'triaged': bool(triaged),
+                    'column': target, 'changed': False}
+        db.execute('UPDATE expenses SET triaged=? WHERE id=?', (triaged, expense_id))
+        log_access(db, user, 'expense_triage', 'expense', expense_id)
+        return {'status': 'ok', 'expense_id': expense_id, 'triaged': bool(triaged),
+                'column': target, 'changed': True}
+
+    def edit_expense(self, db, user, expense_id, fields):
+        # I3: edição inline de valor e categoria, só pelo financeiro e só para
+        # despesas pendentes. A reserva da carteira é derivada (balances()), por
+        # isso o novo valor já vale na próxima leitura — sem ajuste manual.
+        row = expense_rows(db, user, item=expense_id, limit=1).fetchone()
+        if not row:
+            raise NotFoundError('Despesa indisponível.')
+        if expense_status(row) != 'Pendente':
+            raise Conflict('Somente despesas pendentes podem ser editadas.')
+        if 'amount' not in fields and 'category' not in fields:
+            raise FormError('Informe o valor ou a categoria para editar.')
+        new_cents = row['cents']
+        new_category = row['category']
+        if fields.get('amount', '') != '':
+            new_cents = amount(fields['amount'])
+        if fields.get('category', '') != '':
+            new_category = fields['category'].strip()
+            if new_category not in CATEGORIES:
+                raise FormError('Selecione uma categoria válida.', 'category')
+        if new_cents == row['cents'] and new_category == row['category']:
+            return {'status': 'ok', 'expense_id': expense_id, 'cents': row['cents'],
+                    'value': money(row['cents']), 'category': row['category'], 'changed': False}
+        plate, odometer, site = resolve_category_fields(row, new_category, fields)
+        db.execute('UPDATE expenses SET cents=?, category=? WHERE id=?', (new_cents, new_category, expense_id))
+        db.execute('''INSERT INTO expense_fields(expense_id,plate,odometer,site) VALUES(?,?,?,?)
+                      ON CONFLICT(expense_id) DO UPDATE SET plate=excluded.plate,odometer=excluded.odometer,site=excluded.site''',
+                   (expense_id, plate, odometer, site))
+        db.execute('''INSERT INTO expense_edits(expense_id,actor,old_cents,new_cents,old_category,new_category)
+                      VALUES(?,?,?,?,?,?)''', (expense_id, user['id'], row['cents'], new_cents, row['category'], new_category))
+        log_access(db, user, 'expense_edit', 'expense', expense_id)
+        return {'status': 'ok', 'expense_id': expense_id, 'cents': new_cents,
+                'value': money(new_cents), 'category': new_category, 'changed': True}
 
     def reverse_expense(self, db, user, expense_id, fields):
         original = db.execute('''

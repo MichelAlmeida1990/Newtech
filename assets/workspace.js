@@ -220,3 +220,39 @@
     button.addEventListener('click', () => showExpense(button));
   }
 })();
+
+// Toasts de confirmação/erro (I5, dependência de I2/I3): escuros, no canto
+// inferior direito, até 3 empilhados, 4 s. Sem JS, a mensagem estática do
+// servidor continua sendo o feedback (comportamento atual).
+(() => {
+  function showToast(message, kind = 'ok') {
+    let box = document.querySelector('[data-toasts]');
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'toasts';
+      box.setAttribute('data-toasts', '');
+      box.setAttribute('aria-live', 'polite');
+      document.body.append(box);
+    }
+    while (box.children.length >= 3) box.firstChild.remove();
+    const toast = document.createElement('div');
+    toast.className = 'toast toast-' + (['ok', 'info', 'error'].includes(kind) ? kind : 'ok');
+    toast.setAttribute('role', 'status');
+    const dot = document.createElement('span');
+    dot.className = 'toast-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('span');
+    text.textContent = message;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'toast-close';
+    close.setAttribute('aria-label', 'Fechar aviso');
+    close.textContent = '×';
+    close.addEventListener('click', () => toast.remove());
+    toast.append(dot, text, close);
+    box.append(toast);
+    setTimeout(() => toast.remove(), 4000);
+  }
+  window.NewTech = window.NewTech || {};
+  window.NewTech.toast = showToast;
+})();

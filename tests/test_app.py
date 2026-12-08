@@ -325,6 +325,14 @@ class AppTest(unittest.TestCase):
         self.assertNotIn(b'href="/wallets/3"', directory)
         self.assertIn(b'Revisar adiantamento', self.admin.request('/wallets/2')[1])
         self.assertEqual(self.admin.request('/assets/newtech-identidade.jpeg')[0], 200)
+    def test_closed_command_dialog_is_hidden(self):
+        # Regressão: o CSS do diálogo de comando usava `display: grid` sem
+        # restringir a `[open]`, o que sobrepõe o `display: none` do navegador
+        # para <dialog> fechado — a paleta (Ctrl K) ficava aberta sobre todas
+        # as páginas. O drawer já tratava isso com `:not([open])`.
+        code, css, _ = self.admin.request('/workspace.css')
+        self.assertEqual(code, 200)
+        self.assertIn(b'.command-dialog:not([open])', css)
     def test_filters_detail_and_export_use_the_same_scope(self):
         self.credit()
         self.assertEqual(self.submit()[0], 303)
